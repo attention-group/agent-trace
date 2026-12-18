@@ -1,0 +1,135 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed web/dist demo/events.json
+var assets embed.FS
+
+type Call struct {
+	ID       int64   `json:"id"`
+	Session  string  `json:"session"`
+	Project  string  `json:"project"`
+	Agent    string  `json:"agent"`
+	Subagent *string `json:"subagent,omitempty"`
+	Tool     string  `json:"tool"`
+	Kind     string  `json:"kind"`
+	OK       *int    `json:"ok"`
+	Exit     *int    `json:"exit"`
+	Turn     int     `json:"turn"`
+	Raw      int64   `json:"raw"`
+	Returned int64   `json:"returned"`
+	At       int64   `json:"at"`
+}
+
+const limit = 5000
+
+func openJournal(path string) (*sql.DB, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)"}
+	return sql.Open("sqlite", uri.String())
+}
+
+// Match ctx_stats' call filter. Do not fetch body, key, path or call arguments.
+func calls(ctx context.Context, db *sql.DB) ([]Call, bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT seq,session_id,worktree,agent,subagent,tool,kind,ok,exit_code,turn,sandbox_bytes,returned_bytes,created_at
+ FROM events WHERE tool IS NOT NULL AND kind <> 'cost' AND tool <> 'ctx_stats'
+ ORDER BY seq DESC LIMIT ?`, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	result := []Call{}
+	for rows.Next() {
+		if len(result) == limit {
+			return result, true, nil
+		}
+		var c Call
+		if err := rows.Scan(&c.ID, &c.Session, &c.Project, &c.Agent, &c.Subagent, &c.Tool, &c.Kind, &c.OK, &c.Exit, &c.Turn, &c.Raw, &c.Returned, &c.At); err != nil {
+			return nil, false, err
+		}
+		c.Project = filepath.Base(strings.ReplaceAll(c.Project, `\`, "/"))
+		result = append(result, c)
+	}
+	return result, false, rows.Err()
+}
+
+func handler(addr string, db *sql.DB) http.Handler {
+	web, err := fs.Sub(assets, "web/dist")
+	if err != nil {
+		panic(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(web))
+	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var data any
+		var truncated bool
+		if db == nil {
+			sample, _ := assets.ReadFile("demo/events.json")
+			data = json.RawMessage(sample)
+		} else {
+			ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+			defer cancel()
+			records, more, err := calls(ctx, db)
+			if err != nil {
+				log.Print(err)
+				http.Error(w, "无法读取事件。请检查数据库路径、权限和 Context Mode 表结构。", http.StatusServiceUnavailable)
+				return
+			}
+			data, truncated = records, more
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"demo": db == nil, "calls": data, "truncated": truncated})
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && r.URL.Path == "/api/calls" {
+			http.Error(w, "local access only", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	port := flag.Int("port", 9527, "local port")
+	path := flag.String("db", "", "read an existing Context Mode context.db instead of the sample")
+	flag.Parse()
+	var db *sql.DB
+	if *path != "" {
+		var err error
+		db, err = openJournal(*path)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer db.Close()
+	}
+	addr := "127.0.0.1:" + strconv.Itoa(*port)
+	fmt.Printf("Agent Trace  http://%s/\n", addr)
+	server := http.Server{Addr: addr, Handler: handler(addr, db), ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(server.ListenAndServe())
+}

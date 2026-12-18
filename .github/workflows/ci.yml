@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked frontend dependencies
+        run: npm ci --prefix web --no-audit --no-fund
+      - name: Type-check and build embedded UI
+        run: npm run build --prefix web
+      - name: Verify Go formatting and dependencies
+        run: |
+          test -z "$(gofmt -l ./*.go)"
+          go mod verify
+          go mod tidy -diff
+          go vet ./...
+      - name: Test SQLite reader and local API
+        run: go test -race -cover ./...
+      - name: Test aggregation and sample data
+        run: node --test scripts/trace.test.mjs
+      - name: Build standalone binary
+        run: go build -o bin/agent-trace .
+      - name: Test dashboard in Chrome
+        run: node --test web/dashboard.test.mjs
