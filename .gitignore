@@ -1,0 +1,16 @@
+# Local traces and indexes
+/.agent-trace/
+*.db
+*.db-wal
+*.db-shm
+
+# Local configuration
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Build output
+/bin/
+/web/node_modules/
+/web/dist/
