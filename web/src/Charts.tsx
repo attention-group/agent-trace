@@ -6,9 +6,7 @@ import {
   date,
   failures,
   duration,
-  group,
   saved,
-  sessionKey,
   size,
   sum,
   time,
@@ -17,18 +15,21 @@ import {
 
 export const palette = ["#0aab91", "#5385ed", "#8766d7", "#f4ab53", "#e66e85", "#9da9bd"];
 
-export function Metrics({ calls, local }: { calls: Call[]; local: boolean }) {
+export function Metrics({
+  calls,
+  local,
+  sessionCount,
+}: {
+  calls: Call[];
+  local: boolean;
+  sessionCount: number;
+}) {
   const raw = sum(calls, "raw"),
     net = local ? 0 : saved(calls);
   const times = calls.flatMap((c) => (c.durationMs == null ? [] : [c.durationMs]));
   const known = calls.filter((c) => c.outputBytes != null).length;
   const cards: ReadonlyArray<readonly [typeof Timer, string, number | string, string]> = [
-    [
-      Layers3,
-      "会话数",
-      group(calls, sessionKey).length,
-      new Set(calls.map((c) => c.agent)).size + " 种编程助手",
-    ],
+    [Layers3, "会话数", sessionCount, new Set(calls.map((c) => c.agent)).size + " 种编程助手"],
     [Zap, "工具调用", calls.length, failures(calls) + " 次失败"],
     local
       ? ([FileOutput, "日志输出", known ? size(raw) : "—", known + " 次有文本记录"] as const)
