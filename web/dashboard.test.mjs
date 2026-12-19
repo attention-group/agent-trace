@@ -1,3 +1,6 @@
+import { mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -5,42 +8,55 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
+async function openDashboard(t, args) {
+  // Isolate both home paths even if the CLI defaults change.
+  const home = await mkdtemp(join(tmpdir(), "agent-trace-test-"));
+  const logs = join(home, "sessions");
+  await mkdir(logs);
+  const url = "http://127.0.0.1:19527/";
+  const server = spawn("./bin/agent-trace", [...args, "-port", "19527"], {
+    stdio: "inherit",
+    env: { ...process.env, HOME: home, CODEX_HOME: home },
+  });
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      const done = once(server, "exit");
+      server.kill();
+      await done;
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  let ready = false;
+  for (let n = 0; n < 60; n++) {
+    if (server.exitCode !== null) break;
+    if (
+      await fetch(url)
+        .then((r) => r.ok)
+        .catch(() => false)
+    ) {
+      ready = true;
+      break;
+    }
+    await delay(150);
+  }
+  assert.ok(ready, "demo server did not start");
+  const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
+  t.after(() => browser.close());
+  const p = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  p.setDefaultTimeout(8000);
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  p.on("response", (r) => {
+    if (!r.ok()) errors.push([r.status(), r.url()]);
+  });
+  return { p, errors, url, logs };
+}
+
 test(
   "dashboard: find a failed test, inspect the fix and switch project",
   { timeout: 45000 },
   async (t) => {
-    const url = "http://127.0.0.1:19527/";
-    const server = spawn("./bin/agent-trace", ["-port", "19527"], { stdio: "inherit" });
-    t.after(async () => {
-      if (server.exitCode === null && server.signalCode === null) {
-        const done = once(server, "exit");
-        server.kill();
-        await done;
-      }
-    });
-    let ready = false;
-    for (let n = 0; n < 60; n++) {
-      if (server.exitCode !== null) break;
-      if (
-        await fetch(url)
-          .then((r) => r.ok)
-          .catch(() => false)
-      ) {
-        ready = true;
-        break;
-      }
-      await delay(150);
-    }
-    assert.ok(ready, "demo server did not start");
-    const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
-    t.after(() => browser.close());
-    const p = await browser.newPage({ viewport: { width: 1366, height: 900 } });
-    p.setDefaultTimeout(8000);
-    const errors = [];
-    p.on("pageerror", (e) => errors.push(e.message));
-    p.on("response", (r) => {
-      if (!r.ok()) errors.push([r.status(), r.url()]);
-    });
+    const { p, errors, url } = await openDashboard(t, ["-demo"]);
     await p.goto(url);
     const rows = p.locator("tbody tr");
     assert.equal(await p.locator(".number").first().innerText(), "7");
@@ -61,6 +77,45 @@ test(
     assert.equal(await p.locator(".number").first().innerText(), "3");
     await p.setViewportSize({ width: 390, height: 844 });
     assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "default source: read and refresh an isolated Codex rollout",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, errors, url, logs } = await openDashboard(t, []);
+    const file = join(logs, "rollout-fixture.jsonl");
+    const line = (type, payload, second = 0) =>
+      JSON.stringify({ type, payload, timestamp: "2025-01-01T00:00:0" + second + "Z" }) + "\n";
+    await writeFile(
+      file,
+      line("session_meta", { id: "synthetic", cwd: "/fake/fixture" }) +
+        line(
+          "response_item",
+          { type: "function_call", call_id: "a", name: "exec_command", arguments: "private text" },
+          1,
+        ),
+    );
+    await p.goto(url);
+    await p.getByText("Codex 只读").waitFor();
+    await p.getByText("未完成", { exact: true }).filter({ visible: true }).first().waitFor();
+    assert.equal(await p.getByText("输出节省率").count(), 0);
+    await appendFile(
+      file,
+      line(
+        "response_item",
+        { type: "function_call_output", call_id: "a", output: "Exit code: 1\nprivate output" },
+        2,
+      ),
+    );
+    await p.getByRole("button", { name: "刷新" }).click();
+    await p.locator("tbody").getByText("失败").waitFor();
+    assert.equal(await p.locator("tbody tr").count(), 1);
+    await p.locator("tbody tr").click();
+    assert.match(await p.locator("dialog").innerText(), /1.00 s/);
+    assert.doesNotMatch(await p.locator("body").innerText(), /private/);
     assert.deepEqual(errors, []);
   },
 );

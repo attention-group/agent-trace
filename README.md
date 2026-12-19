@@ -6,23 +6,46 @@ Agent Trace 是面向 AI 编程助手的本地可观测性面板。遇到助手�
 
 ![Agent Trace 运行概览，使用合成会话](docs/dashboard.png)
 
-## 运行预览版
+## 默认读取本地 Codex 会话
 
 准备 Go 1.26 或更高版本、Node.js 24.15 或更高版本、npm 和 Make。在仓库根目录运行以下命令，首次构建需要下载依赖。
 
+运行下列命令后，浏览器首次请求数据时才会扫描本地会话。如果只想看合成数据，请改用 `make demo`。
+
 ```sh
-make demo
+make run
 ```
 
 打开 [本地面板](http://127.0.0.1:9527/)。构建后可以直接运行 `./bin/agent-trace`，前端和样例已随 Go 程序一起打包。按 Ctrl+C 停止服务。
 
-### 试着定位一次失败
+### 选择数据来源
+
+| 启动方式 | 来源 |
+| --- | --- |
+| `./bin/agent-trace` | 默认读取 `$CODEX_HOME/sessions`，未设置时使用 `~/.codex/sessions` |
+| `./bin/agent-trace -sessions /path/to/fixtures` | 只读取指定目录中的 JSONL，可使用自己构造的样本 |
+| `./bin/agent-trace -demo` | 只使用内置演示数据 |
+| `./bin/agent-trace -db /path/to/context.db` | 只读查询指定的 Context Mode 数据库 |
+
+三个选项互斥。目录不存在或不可读时会显示错误，不会自动切换到其他来源。服务仅监听本机回环地址，没有账号鉴权，切勿转发到公网。
+
+### 本地会话的统计范围
+
+- 递归读取目录中的普通 `.jsonl` 文件，跳过符号链接。首次请求逐行解析，刷新时读取新增记录，识别新建、替换、缩短、删除的文件。进度和调用摘要只保存在进程内存里，重启后重新扫描。
+- 读取 `session_meta`、`turn_context` 和 `response_item`，按会话和调用 ID 关联函数调用、自定义工具调用及对应输出。只展示有工具调用的会话。无匹配开始记录的输出和嵌套事件不单独计数。
+- 仅返回会话 ID、项目目录末级名称、工具名、轮次、状态、退出码、时间和大小等元数据。不会把提示词、命令参数、文件内容和输出正文写入索引或传给浏览器。同名项目目录会合并展示。
+- 日志输出按已记录文本的 UTF-8 字节数统计，可能已截断。耗时采用匹配的宿主时长或调用与结果的时间差。无结束记录时显示“未完成”，未提供明确状态的结果显示“未知”。不推断压缩率、Token 或费用。
+- 末尾尚未换行的记录留待下次刷新，损坏或超过 16 MiB 的行跳过并提示。较大的目录首次打开需要等待扫描，当前没有后台监听或持久索引。
+
+### 用演示模式定位一次失败
+
+使用 `make demo` 启动以下示例。
 
 1. 在「运行概览」的调用记录中选择「失败」，打开最近的 `npm test -- login`，查看退出码 1。
 2. 点击「查看会话时间线」，检查最后三条调用。第一次测试失败，随后修改 `src/login.ts`，第二次测试成功。
 3. 在「工具分析」选择 `ctx_execute`，点击「原始输出」按大小排序。也可以在顶部切换项目，比较调用分布和返回大小。
 
-内置的 2 个项目、7 个会话和 71 次调用均为合成样例。示例命令没有实际执行。面板不会自动扫描个人日志。
+内置的 2 个项目、7 个会话和 71 次调用均为合成样例。示例命令没有实际执行。演示模式不会扫描个人日志。
 
 ## 读取 Context Mode 数据库
 
@@ -51,7 +74,7 @@ make build
 
 ## 自动化测试
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送、拉取请求和手动触发时执行 TypeScript 类型检查、Vite 构建、Go 格式和依赖检查、`go vet`、竞态检测、SQLite 只读与隐私测试、统计测试，以及 Chrome 端到端测试。CI 使用已提交的合成样例，无需私人数据库。
+[GitHub Actions](.github/workflows/ci.yml) 在推送、拉取请求和手动触发时执行 TypeScript 类型检查、Vite 构建、Go 格式和依赖检查、`go vet`、竞态检测、SQLite 只读与隐私测试、统计测试，以及 Chrome 端到端测试。CI 只使用合成数据。浏览器测试会把服务进程的 HOME 和 CODEX_HOME 指向一次性临时目录。
 
 ```sh
 make test
@@ -64,7 +87,7 @@ node --test web/dashboard.test.mjs
 
 ## 后续开发
 
-预览版用 Go 标准库 HTTP 服务、SQLite、React 和 TypeScript 验证会话复盘流程。独立导入 Codex JSONL、实时 Hook、耗时及 Token 分析仍在规划中。
+预览版用 Go 标准库 HTTP 服务、SQLite、React 和 TypeScript 验证会话复盘流程。目前支持直接读取 Codex JSONL，持久化索引、实时 Hook 与 Token 分析仍在规划中。
 
 - [六阶段开发路线图](docs/roadmap.md) 列出各版本的功能、优先级与验收场景。
 - [产品需求](docs/PRD.md) 定义目标使用场景和数据边界。
