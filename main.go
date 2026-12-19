@@ -23,6 +23,9 @@ import (
 var assets embed.FS
 
 type Call struct {
+	Output   *int64  `json:"outputBytes,omitempty"`
+	Duration *int64  `json:"durationMs,omitempty"`
+	Pending  bool    `json:"pending,omitempty"`
 	ID       int64   `json:"id"`
 	Session  string  `json:"session"`
 	Project  string  `json:"project"`
@@ -71,13 +74,15 @@ func calls(ctx context.Context, db *sql.DB) ([]Call, bool, error) {
 		if err := rows.Scan(&c.ID, &c.Session, &c.Project, &c.Agent, &c.Subagent, &c.Tool, &c.Kind, &c.OK, &c.Exit, &c.Turn, &c.Raw, &c.Returned, &c.At); err != nil {
 			return nil, false, err
 		}
-		c.Project = filepath.Base(strings.ReplaceAll(c.Project, `\`, "/"))
+		c.Project = projectName(c.Project)
 		result = append(result, c)
 	}
 	return result, false, rows.Err()
 }
 
-func handler(addr string, db *sql.DB) http.Handler {
+func projectName(path string) string { return filepath.Base(strings.ReplaceAll(path, `\`, "/")) }
+
+func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 	web, err := fs.Sub(assets, "web/dist")
 	if err != nil {
 		panic(err)
@@ -86,6 +91,16 @@ func handler(addr string, db *sql.DB) http.Handler {
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if sessions != nil {
+			snapshot, err := sessions.snapshot(r.Context())
+			if err != nil {
+				http.Error(w, "无法读取 Codex 会话目录，请检查目录是否存在、访问权限或 -sessions 参数。", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(snapshot)
+			return
+		}
 		var data any
 		var truncated bool
 		if db == nil {
@@ -117,8 +132,21 @@ func handler(addr string, db *sql.DB) http.Handler {
 
 func main() {
 	port := flag.Int("port", 9527, "local port")
-	path := flag.String("db", "", "read an existing Context Mode context.db instead of the sample")
+	path := flag.String("db", "", "read an existing Context Mode context.db instead of Codex sessions")
+	dir := flag.String("sessions", "", "read Codex JSONL from a custom sessions directory")
+	demo := flag.Bool("demo", false, "use embedded synthetic calls only")
 	flag.Parse()
+	if (*demo && (*dir != "" || *path != "")) || (*dir != "" && *path != "") {
+		log.Fatal("choose only one of -demo, -db or -sessions")
+	}
+	var sessions *sessionReader
+	if !*demo && *path == "" {
+		root, err := sessionDir(*dir)
+		if err != nil {
+			log.Fatal(err)
+		}
+		sessions = &sessionReader{dir: root}
+	}
 	var db *sql.DB
 	if *path != "" {
 		var err error
@@ -130,6 +158,6 @@ func main() {
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(*port)
 	fmt.Printf("Agent Trace  http://%s/\n", addr)
-	server := http.Server{Addr: addr, Handler: handler(addr, db), ReadHeaderTimeout: 5 * time.Second}
+	server := http.Server{Addr: addr, Handler: handler(addr, db, sessions), ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }

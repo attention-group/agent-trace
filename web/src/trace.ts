@@ -14,9 +14,18 @@ export type Call = {
   at: number;
   title?: string;
   summary?: string;
+  pending?: boolean;
+  outputBytes?: number;
+  durationMs?: number;
 };
 
-export type Snapshot = { demo: boolean; truncated: boolean; calls: Call[] };
+export type Snapshot = {
+  source?: "codex";
+  skipped?: number;
+  demo: boolean;
+  truncated: boolean;
+  calls: Call[];
+};
 
 export function group(calls: Call[], key: (c: Call) => string) {
   const groups = new Map<string, Call[]>();
@@ -33,17 +42,24 @@ export const title = (c: Call) => c.title || c.session || "未命名会话";
 export const summary = (c: Call) =>
   c.summary ||
   (
-    { cmd: "执行命令", edit: "修改文件", toolerr: "工具报错", index: "建立索引" } as Record<
-      string,
-      string
-    >
+    {
+      tool: "工具调用",
+      cmd: "执行命令",
+      edit: "修改文件",
+      toolerr: "工具报错",
+      index: "建立索引",
+    } as Record<string, string>
   )[c.kind] ||
   c.kind;
 export const agent = (c: Call) =>
   c.agent === "codex" ? "Codex" : c.agent === "claude-code" ? "Claude Code" : c.agent;
-export const status = (c: Call) => (c.ok === 1 ? "成功" : c.ok === 0 ? "失败" : "未知");
+export const status = (c: Call) =>
+  c.pending ? "未完成" : c.ok === 1 ? "成功" : c.ok === 0 ? "失败" : "未知";
+export const duration = (ms?: number) =>
+  ms == null ? "—" : ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s";
+export const bytes = (c: Call) => c.outputBytes ?? c.raw;
 export const sum = (calls: Call[], key: "returned" | "raw") =>
-  calls.reduce((n, c) => n + c[key], 0);
+  calls.reduce((n, c) => n + (key === "raw" ? bytes(c) : c[key]), 0);
 export const failures = (calls: Call[]) => calls.filter((c) => c.ok === 0).length;
 export function saved(calls: Call[]) {
   // Follow ctx_stats: retrieval overhead offsets savings within each agent run.
@@ -78,7 +94,7 @@ export function buckets(calls: Call[]) {
   for (const c of calls) {
     const bin = bins[Math.floor((c.at - first) / step)];
     bin.count++;
-    bin.raw += c.raw;
+    bin.raw += bytes(c);
     bin.returned += c.returned;
   }
   return bins;

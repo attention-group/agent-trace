@@ -36,7 +36,7 @@ func TestJournal(t *testing.T) {
 		t.Fatal("journal is writable")
 	}
 	const addr = "127.0.0.1:9527"
-	h := handler(addr, db)
+	h := handler(addr, db, nil)
 	query := func(host string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://"+host+"/api/calls", nil))

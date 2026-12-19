@@ -25,6 +25,8 @@ import {
   agent,
   date,
   failures,
+  bytes,
+  duration,
   group,
   sessionKey,
   size,
@@ -103,11 +105,13 @@ function Timeline({
   heading,
   inspect,
   ascending = false,
+  local,
 }: {
   calls: Call[];
   heading: string;
   inspect: (id: number) => void;
   ascending?: boolean;
+  local: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [state, setState] = useState("");
@@ -124,7 +128,7 @@ function Timeline({
         .includes(query.trim().toLowerCase()),
   );
   if (order === "正序") visible.reverse();
-  if (order === "输出") visible.sort((a, b) => b.raw - a.raw);
+  if (order === "输出") visible.sort((a, b) => bytes(b) - bytes(a));
   const days = calls.length && date(calls[0].at) !== date(calls.at(-1)!.at);
   return (
     <section className="table">
@@ -153,6 +157,7 @@ function Timeline({
             <option>失败</option>
             <option>成功</option>
             <option>未知</option>
+            {local && <option>未完成</option>}
           </select>
         </div>
       </div>
@@ -176,10 +181,10 @@ function Timeline({
                   className="flex"
                   onClick={() => setOrder(order === "输出" ? "倒序" : "输出")}
                 >
-                  原始输出 <ArrowDownUp size={12} />
+                  {local ? "日志输出" : "原始输出"} <ArrowDownUp size={12} />
                 </button>
               </th>
-              <th>返回大小</th>
+              <th>{local ? "耗时" : "返回大小"}</th>
               <th />
             </tr>
           </thead>
@@ -202,8 +207,8 @@ function Timeline({
                     {status(c)}
                   </span>
                 </td>
-                <td>{size(c.raw)}</td>
-                <td>{size(c.returned)}</td>
+                <td>{local && c.outputBytes == null ? "—" : size(bytes(c))}</td>
+                <td>{local ? duration(c.durationMs) : size(c.returned)}</td>
                 <td>
                   <ChevronRight size={15} />
                 </td>
@@ -230,6 +235,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
   const [info, setInfo] = useState(false);
   const [id, setId] = useState<number>();
   const [keyword, setKeyword] = useState("");
+  const local = data.source === "codex";
   const all = data.calls;
   const calls = all.filter((c) => !project || c.project === project);
   const sessions = group(calls, sessionKey);
@@ -289,8 +295,8 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
         <button className="source" onClick={() => setInfo(true)}>
           <Database size={18} />
           <span>
-            {data.demo ? "演示数据" : "本地数据库"}
-            <small>Context Mode</small>
+            {local ? "本地会话" : data.demo ? "演示数据" : "本地数据库"}
+            <small>{local ? "Codex JSONL" : "Context Mode"}</small>
           </span>
           <CircleHelp size={15} />
         </button>
@@ -322,7 +328,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
           <div className="flex">
             <button className="mode flex" onClick={() => setInfo(true)}>
               <i />
-              {data.demo ? "演示模式" : "只读模式"}
+              {local ? "Codex 只读" : data.demo ? "演示模式" : "只读模式"}
             </button>
             <button className="refresh flex" onClick={refresh} disabled={busy}>
               <RefreshCw className={busy ? "spin" : ""} size={14} />
@@ -348,6 +354,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               </span>
             )}
           </div>
+          {!!data.skipped && <p>有 {data.skipped} 个文件或记录未能读取，统计可能不完整。</p>}
           {data.truncated && (
             <p>本次仅加载数据库最近写入的 5,000 条调用。统计范围限于已加载记录。</p>
           )}
@@ -355,9 +362,15 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
             <section className="empty">当前项目没有工具调用。请检查数据源或选择其他项目。</section>
           ) : page === 0 ? (
             <>
-              <Metrics calls={calls} />
-              <Charts calls={calls} open={(t) => go(2, "", t)} />
-              <Timeline key={project} calls={calls} heading="调用记录" inspect={setId} />
+              <Metrics local={local} calls={calls} />
+              <Charts local={local} calls={calls} open={(t) => go(2, "", t)} />
+              <Timeline
+                local={local}
+                key={project}
+                calls={calls}
+                heading="调用记录"
+                inspect={setId}
+              />
             </>
           ) : page === 1 && !selected ? (
             <section className="table">
@@ -428,8 +441,8 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                       <th>工具</th>
                       <th>调用</th>
                       <th>失败</th>
-                      <th>原始输出</th>
-                      <th>返回大小</th>
+                      <th>{local ? "日志输出" : "原始输出"}</th>
+                      <th>{local ? "未完成" : "返回大小"}</th>
                       <th>最大输出</th>
                       <th />
                     </tr>
@@ -444,9 +457,19 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                         </td>
                         <td>{g.length}</td>
                         <td>{failures(g)}</td>
-                        <td>{size(sum(g, "raw"))}</td>
-                        <td>{size(sum(g, "returned"))}</td>
-                        <td>{size(Math.max(...g.map((c) => c.raw)))}</td>
+                        <td>
+                          {local && g.every((c) => c.outputBytes == null)
+                            ? "—"
+                            : size(sum(g, "raw"))}
+                        </td>
+                        <td>
+                          {local ? g.filter((c) => c.pending).length : size(sum(g, "returned"))}
+                        </td>
+                        <td>
+                          {local && g.every((c) => c.outputBytes == null)
+                            ? "—"
+                            : size(g.reduce((n, c) => Math.max(n, bytes(c)), 0))}
+                        </td>
                         <td>
                           <ChevronRight size={15} />
                         </td>
@@ -464,6 +487,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 </div>
               )}
               <Timeline
+                local={local}
                 key={session + tool}
                 calls={active}
                 heading={selected ? "会话时间线" : "工具调用"}
@@ -477,14 +501,22 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
       {info && (
         <Dialog heading="数据来源" close={() => setInfo(false)}>
           <p>
-            {data.demo
-              ? "当前展示由 Context Mode 处理的合成会话。示例命令没有实际执行，也没有扫描你的本地会话。"
-              : "当前只读查询 Context Mode 的 events 表。操作摘要仅显示事件类型。点击刷新可以重新查询。"}
+            {local
+              ? "只读解析 Codex 的会话 JSONL，按调用 ID 关联工具与结果。点击刷新可加载新增记录。未记录工具调用的会话不会显示。"
+              : data.demo
+                ? "当前展示由 Context Mode 处理的合成会话。示例命令没有实际执行，也没有扫描你的本地会话。"
+                : "当前只读查询 Context Mode 的 events 表。操作摘要仅显示事件类型。点击刷新可以重新查询。"}
           </p>
-          <p>
-            输出节省率按会话、助手及子助手分别统计。原始输出减去返回字节后，负值记为零，再汇总除以总原始输出。该比例不代表
-            Token 或费用节省。
-          </p>
+          {local ? (
+            <p>
+              日志输出只统计已记录的文本字节。耗时优先使用宿主记录，否则取调用与结果的时间差。未完成表示没有匹配的结束记录，未知表示无法确认成功或失败。
+            </p>
+          ) : (
+            <p>
+              输出节省率按会话、助手及子助手分别统计。原始输出减去返回字节后，负值记为零，再汇总除以总原始输出。该比例不代表
+              Token 或费用节省。
+            </p>
+          )}
           {data.demo && (
             <>
               <p>接入已有数据库时，可在项目根目录另开端口运行</p>
@@ -503,11 +535,15 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               项目: current.project,
               助手: [agent(current), current.subagent].filter(Boolean).join(" / "),
               时间: date(current.at) + " " + time(current.at),
-              轮次: current.turn,
+              轮次: current.turn || "未记录",
               状态: status(current),
               退出码: current.exit ?? "未记录",
-              原始输出: size(current.raw),
-              返回内容: size(current.returned),
+              ...(local
+                ? {
+                    日志输出: current.outputBytes == null ? "—" : size(current.outputBytes),
+                    耗时: duration(current.durationMs),
+                  }
+                : { 原始输出: size(current.raw), 返回内容: size(current.returned) }),
               事件序号: current.id,
             }).map(([k, v]) => (
               <div className="between" key={k}>
@@ -558,7 +594,7 @@ function App() {
   ) : data ? (
     <Board data={data} refresh={refresh} busy={busy} />
   ) : (
-    <div className="empty">正在读取工具调用…</div>
+    <div className="empty">正在读取工具调用，首次扫描可能需要一些时间…</div>
   );
 }
 

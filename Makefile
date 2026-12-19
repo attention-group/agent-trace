@@ -1,7 +1,10 @@
-.PHONY: demo build web test sample
+.PHONY: run demo build web test sample
+
+run: build
+	./bin/agent-trace
 
 demo: build
-	./bin/agent-trace
+	./bin/agent-trace -demo
 
 web: web/node_modules/.package-lock.json
 	npm run build --prefix web
