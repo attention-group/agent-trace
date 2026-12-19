@@ -2,7 +2,11 @@
 
 [![CI](https://github.com/attention-group/agent-trace/actions/workflows/ci.yml/badge.svg)](https://github.com/attention-group/agent-trace/actions/workflows/ci.yml)
 
-Agent Trace 是面向 AI 编程助手的本地可观测性面板。遇到助手反复运行测试时，可以从失败记录进入会话，看看两次测试之间改了什么，再核对哪些工具返回了最多内容。
+**Agent Trace 是一款本地优先的 AI 编程助手调试与可观测性工具，帮助开发者看清 Agent 的执行过程、定位失败步骤，改进日常编程工作流。**
+
+当 Codex 反复运行同一组测试时，你可以从第一次失败进入会话，展开两次测试之间的文件差异，核对重试结果，再查看哪一轮的输入 Token 增长最多。
+
+当前版本重点支持**事后复盘**。后续的**实时监控**将帮助你在任务执行时发现重复失败，**长期优化**将帮助你对比调整项目规范前后的重试次数、耗时和用量。详见[产品定位与场景目标](docs/PRD.md#产品定位)。
 
 ![Agent Trace 运行概览，使用合成会话](docs/dashboard.png)
 
