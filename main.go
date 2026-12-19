@@ -23,6 +23,8 @@ import (
 var assets embed.FS
 
 type Call struct {
+	Files    []fileEdit `json:"files,omitempty"`
+	location patchLocation
 	Output   *int64  `json:"outputBytes,omitempty"`
 	Duration *int64  `json:"durationMs,omitempty"`
 	Pending  bool    `json:"pending,omitempty"`
@@ -88,6 +90,9 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 		panic(err)
 	}
 	mux := http.NewServeMux()
+	if sessions != nil {
+		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
+	}
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -121,7 +126,7 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 		json.NewEncoder(w).Encode(map[string]any{"demo": db == nil, "calls": data, "truncated": truncated})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && r.URL.Path == "/api/calls" {
+		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
 		}

@@ -1,4 +1,24 @@
+export type Observation = {
+  session: string;
+  project: string;
+  at: number;
+  turn: number;
+  input?: number;
+  output?: number;
+  cached?: number;
+  window?: number;
+  compacted?: boolean;
+};
+export type FileEdit = {
+  path: string;
+  moveTo?: string;
+  action: "add" | "delete" | "update" | "move";
+  added: number;
+  removed: number;
+  hasDiff: boolean;
+};
 export type Call = {
+  files?: FileEdit[];
   id: number;
   session: string;
   project: string;
@@ -20,6 +40,7 @@ export type Call = {
 };
 
 export type Snapshot = {
+  context?: Observation[];
   source?: "codex";
   skipped?: number;
   demo: boolean;
@@ -37,9 +58,11 @@ export function group(calls: Call[], key: (c: Call) => string) {
   return [...groups.values()];
 }
 
-export const sessionKey = (c: Call) => JSON.stringify([c.project, c.session, c.agent]);
-export const title = (c: Call) => c.title || c.session || "未命名会话";
+export type Session = Pick<Call, "project" | "session" | "agent" | "title" | "at">;
+export const sessionKey = (c: Session) => JSON.stringify([c.project, c.session, c.agent]);
+export const title = (c: Session) => c.title || c.session || "未命名会话";
 export const summary = (c: Call) =>
+  c.files?.map((f) => f.path + (f.moveTo ? " → " + f.moveTo : "")).join("、") ||
   c.summary ||
   (
     {
@@ -51,7 +74,7 @@ export const summary = (c: Call) =>
     } as Record<string, string>
   )[c.kind] ||
   c.kind;
-export const agent = (c: Call) =>
+export const agent = (c: Session) =>
   c.agent === "codex" ? "Codex" : c.agent === "claude-code" ? "Claude Code" : c.agent;
 export const status = (c: Call) =>
   c.pending ? "未完成" : c.ok === 1 ? "成功" : c.ok === 0 ? "失败" : "未知";
@@ -98,4 +121,39 @@ export function buckets(calls: Call[]) {
     bin.returned += c.returned;
   }
   return bins;
+}
+
+export function sessionGroups(calls: Call[], observations: Observation[]) {
+  const map = new Map<string, { head: Session; calls: Call[]; points: Observation[] }>();
+  for (const g of group(calls, sessionKey)) {
+    map.set(sessionKey(g[0]), { head: g[0], calls: g, points: [] });
+  }
+  for (const point of observations) {
+    const head = { ...point, agent: "codex" };
+    const key = sessionKey(head);
+    const row = map.get(key) ?? { head, calls: [], points: [] as Observation[] };
+    if (point.at > row.head.at) row.head = { ...row.head, at: point.at };
+    row.points.push(point);
+    map.set(key, row);
+  }
+  return [...map.values()].sort((a, b) => b.head.at - a.head.at);
+}
+
+export function contextStats(points: Observation[]) {
+  let previous: number | undefined;
+  let peak: number | undefined;
+  let compactions = 0;
+  let largest: number | undefined;
+  const rows = points.map((p) => {
+    if (p.compacted) compactions++;
+    const delta = p.input == null || previous == null ? undefined : p.input - previous;
+    if (p.input != null) {
+      peak = Math.max(peak ?? 0, p.input);
+      previous = p.input;
+      if (delta != null) largest = Math.max(largest ?? 0, delta);
+    }
+    return { ...p, delta };
+  });
+  const latest = [...rows].reverse().find((p) => p.input != null);
+  return { rows, peak, compactions, largest, latest };
 }

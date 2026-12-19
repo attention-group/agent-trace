@@ -27,8 +27,9 @@ import {
   failures,
   bytes,
   duration,
-  group,
   sessionKey,
+  sessionGroups,
+  type Session,
   size,
   status,
   sum,
@@ -42,6 +43,7 @@ import {
 import { Charts, Metrics } from "./Charts";
 import "./style.css";
 
+import { Files, SessionReview } from "./SessionReview";
 const pages = ["运行概览", "会话记录", "工具分析"] as const;
 const icons = [LayoutDashboard, MessagesSquare, Wrench];
 const toolIcons: Record<string, typeof Terminal> = {
@@ -238,9 +240,13 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
   const local = data.source === "codex";
   const all = data.calls;
   const calls = all.filter((c) => !project || c.project === project);
-  const sessions = group(calls, sessionKey);
-  const selected = sessions.find(([c]) => sessionKey(c) === session);
-  const active = selected || (tool ? calls.filter((c) => c.tool === tool) : calls);
+  const observations = data.context ?? [];
+  const sessions = sessionGroups(
+    calls,
+    observations.filter((p) => !project || p.project === project),
+  );
+  const selected = sessions.find(({ head }) => sessionKey(head) === session);
+  const active = selected?.calls || (tool ? calls.filter((c) => c.tool === tool) : calls);
   const current = all.find((c) => c.id === id);
   const go = (p: number, s = "", t = "") => {
     setPage(p);
@@ -250,10 +256,11 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
     setId(undefined);
     window.scrollTo(0, 0);
   };
-  const openSession = (c: Call) => go(1, sessionKey(c));
-  const first = active.at(-1),
-    last = active[0];
-  const viewTitle = selected ? title(selected[0]) : tool || pages[page];
+  const openSession = (c: Session) => go(1, sessionKey(c));
+  const opening = selected?.points[0];
+  const first = opening && opening.at < (active.at(-1)?.at ?? Infinity) ? opening : active.at(-1);
+  const last = selected?.head ?? active[0];
+  const viewTitle = selected ? title(selected.head) : tool || pages[page];
   return (
     <>
       <aside>
@@ -281,7 +288,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               <ChevronRight size={15} />
             </button>
           </div>
-          {sessions.slice(0, 5).map(([c]) => (
+          {sessions.slice(0, 5).map(({ head: c }) => (
             <button
               className={session === sessionKey(c) ? "selected" : ""}
               key={sessionKey(c)}
@@ -317,7 +324,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 }}
               >
                 <option value="">全部项目</option>
-                {[...new Set(all.map((c) => c.project))].map((p) => (
+                {[...new Set([...all, ...observations].map((c) => c.project))].map((p) => (
                   <option key={p}>{p}</option>
                 ))}
               </select>
@@ -358,11 +365,14 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
           {data.truncated && (
             <p>本次仅加载数据库最近写入的 5,000 条调用。统计范围限于已加载记录。</p>
           )}
-          {!calls.length ? (
-            <section className="empty">当前项目没有工具调用。请检查数据源或选择其他项目。</section>
+          {!calls.length && (page !== 1 || !sessions.length) ? (
+            <section className="empty">
+              当前项目没有工具调用。
+              {sessions.length ? "请前往会话记录查看上下文变化。" : "请检查数据源或选择其他项目。"}
+            </section>
           ) : page === 0 ? (
             <>
-              <Metrics local={local} calls={calls} />
+              <Metrics sessionCount={sessions.length} local={local} calls={calls} />
               <Charts local={local} calls={calls} open={(t) => go(2, "", t)} />
               <Timeline
                 local={local}
@@ -402,14 +412,13 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                   </thead>
                   <tbody>
                     {sessions
-                      .filter(([c]) =>
+                      .filter(({ head: c }) =>
                         [title(c), c.project, c.session, agent(c)]
                           .join(" ")
                           .toLowerCase()
                           .includes(keyword.toLowerCase()),
                       )
-                      .map((g) => {
-                        const c = g[0];
+                      .map(({ head: c, calls: g }) => {
                         return (
                           <tr key={sessionKey(c)} onClick={() => openSession(c)}>
                             <td>
@@ -483,8 +492,11 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
             <>
               {selected && (
                 <div className="meta">
-                  {selected[0].project}　/　{agent(selected[0])}　/　{selected[0].session}
+                  {selected.head.project}　/　{agent(selected.head)}　/　{selected.head.session}
                 </div>
+              )}
+              {local && selected && (
+                <SessionReview key={session} calls={selected.calls} points={selected.points} />
               )}
               <Timeline
                 local={local}
@@ -502,7 +514,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
         <Dialog heading="数据来源" close={() => setInfo(false)}>
           <p>
             {local
-              ? "只读解析 Codex 的会话 JSONL，按调用 ID 关联工具与结果。点击刷新可加载新增记录。未记录工具调用的会话不会显示。"
+              ? "只读解析 Codex 的会话 JSONL，按调用 ID 关联工具与结果。点击刷新可加载新增记录。会话详情提供补丁摘要和输入 Token 变化。"
               : data.demo
                 ? "当前展示由 Context Mode 处理的合成会话。示例命令没有实际执行，也没有扫描你的本地会话。"
                 : "当前只读查询 Context Mode 的 events 表。操作摘要仅显示事件类型。点击刷新可以重新查询。"}
@@ -552,7 +564,11 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               </div>
             ))}
           </dl>
-          {!data.demo && <p>已隐藏原始命令、文件路径及输出内容。</p>}
+          {local && current.kind === "edit" ? (
+            <Files calls={[current]} />
+          ) : (
+            !data.demo && <p>已隐藏原始命令及输出内容。</p>
+          )}
           <button className="primary" onClick={() => openSession(current)}>
             查看会话时间线 <ChevronRight size={15} />
           </button>

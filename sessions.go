@@ -24,6 +24,8 @@ type sessionReader struct {
 }
 
 type rollout struct {
+	cwd                      string
+	history                  contextHistory
 	info                     fs.FileInfo
 	offset                   int64
 	session, project, turnID string
@@ -47,11 +49,12 @@ func sessionDir(dir string) (string, error) {
 }
 
 type sessionSnapshot struct {
-	Source    string `json:"source"`
-	Demo      bool   `json:"demo"`
-	Truncated bool   `json:"truncated"`
-	Calls     []Call `json:"calls"`
-	Skipped   int    `json:"skipped"`
+	Context   []observation `json:"context,omitempty"`
+	Source    string        `json:"source"`
+	Demo      bool          `json:"demo"`
+	Truncated bool          `json:"truncated"`
+	Calls     []Call        `json:"calls"`
+	Skipped   int           `json:"skipped"`
 }
 
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
@@ -62,6 +65,7 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	// A copied rollout can contain the same session and call IDs.
 	type key struct{ session, id string }
 	seen := make(map[key]int)
+	histories := make(map[string][]observation)
 	err := filepath.WalkDir(s.dir, func(path string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -88,6 +92,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 			return nil
 		}
 		next[path] = file
+		if len(file.history.points) > len(histories[file.session]) {
+			histories[file.session] = file.history.points
+		}
 		result.Skipped += file.skipped
 		for id, c := range file.records {
 			k := key{c.Session, id}
@@ -106,6 +113,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 		return result, err
 	}
 	s.files = next
+	for _, points := range histories {
+		result.Context = append(result.Context, points...)
+	}
 	sort.Slice(result.Calls, func(i, j int) bool {
 		a, b := result.Calls[i], result.Calls[j]
 		if a.At == b.At {
@@ -173,19 +183,29 @@ type event struct {
 	Timestamp string `json:"timestamp"`
 	Type      string `json:"type"`
 	Payload   struct {
-		Type    string          `json:"type"`
-		ID      string          `json:"id"`
-		Session string          `json:"session_id"`
-		Cwd     string          `json:"cwd"`
-		Turn    string          `json:"turn_id"`
-		Name    string          `json:"name"`
-		Call    string          `json:"call_id"`
-		Output  json.RawMessage `json:"output"`
-		Exit    *int            `json:"exit_code"`
-		Item    struct {
-			ID       string `json:"id"`
-			Status   string `json:"status"`
-			Exit     *int   `json:"exit_code"`
+		Input     json.RawMessage `json:"input"`
+		Arguments json.RawMessage `json:"arguments"`
+		Changes   json.RawMessage `json:"changes"`
+		Success   *bool           `json:"success"`
+		Window    int64           `json:"model_context_window"`
+		Info      json.RawMessage `json:"info"`
+		Usage     json.RawMessage `json:"usage"`
+		Response  string          `json:"response_id"`
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		Session   string          `json:"session_id"`
+		Cwd       string          `json:"cwd"`
+		Turn      string          `json:"turn_id"`
+		Name      string          `json:"name"`
+		Call      string          `json:"call_id"`
+		Output    json.RawMessage `json:"output"`
+		Exit      *int            `json:"exit_code"`
+		Item      struct {
+			Type     string          `json:"type"`
+			Changes  json.RawMessage `json:"changes"`
+			ID       string          `json:"id"`
+			Status   string          `json:"status"`
+			Exit     *int            `json:"exit_code"`
 			Duration *struct {
 				Secs  int64 `json:"secs"`
 				Nanos int64 `json:"nanos"`
@@ -200,6 +220,7 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 		return false
 	}
 	p := e.Payload
+	r.observe(e)
 	switch e.Type {
 	case "session_meta":
 		if r.session == "" {
@@ -209,6 +230,7 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 			}
 		}
 		if p.Cwd != "" {
+			r.cwd = p.Cwd
 			r.project = projectName(p.Cwd)
 		}
 	case "turn_context":
@@ -217,10 +239,41 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 			r.turnID = p.Turn
 		}
 		if p.Cwd != "" {
+			r.cwd = p.Cwd
 			r.project = projectName(p.Cwd)
 		}
 	case "event_msg":
-		// Enrich an existing tool call only. Nested execution events have their own IDs.
+		// Older logs store patch results as a path map. Newer ones use FileChange items.
+		if p.Type == "patch_apply_end" || (p.Type == "item_completed" && p.Item.Type == "FileChange") {
+			id := p.Call
+			if id == "" {
+				id = p.Item.ID
+			}
+			if id == "" || r.session == "" {
+				return false
+			}
+			c := r.records[id]
+			if c == nil {
+				at, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+				if err != nil {
+					return false
+				}
+				*nextID++
+				c = &Call{ID: *nextID, Session: r.session, Project: r.project, Agent: "codex", Tool: "apply_patch", Kind: "edit", Turn: r.turn, At: at.UnixMilli()}
+				r.records[id] = c
+			}
+			r.recordPatch(c, e, line)
+			state := p.Item.Status
+			if p.Success != nil {
+				if *p.Success {
+					state = "completed"
+				} else {
+					state = "failed"
+				}
+			}
+			c.finish(nil, state)
+			return true
+		}
 		switch p.Type {
 		case "exec_command_end":
 			if c := r.records[p.Call]; c != nil {
@@ -257,6 +310,9 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 				kind = "cmd"
 			}
 			r.records[p.Call] = &Call{ID: *nextID, Session: r.session, Project: r.project, Tool: p.Name, Agent: "codex", Kind: kind, At: at.UnixMilli(), Turn: r.turn, Pending: true}
+			if kind == "edit" {
+				r.recordPatch(r.records[p.Call], e, line)
+			}
 		case "function_call_output", "custom_tool_call_output":
 			if c := r.records[p.Call]; c != nil {
 				c.completeOutput(p.Output)

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -116,6 +116,35 @@ test(
     await p.locator("tbody tr").click();
     assert.match(await p.locator("dialog").innerText(), /1.00 s/);
     assert.doesNotMatch(await p.locator("body").innerText(), /private/);
+    assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "inspect file changes and context without fetching code until requested",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, errors, url, logs } = await openDashboard(t, []);
+    await copyFile("demo/codex/rollout-example.jsonl", join(logs, "rollout-example.jsonl"));
+    let diffRequests = 0;
+    p.on("request", (r) => {
+      if (r.url().includes("/api/changes/")) diffRequests++;
+    });
+    await p.goto(url);
+    await p.getByRole("navigation").getByText("会话记录").click();
+    await p.getByRole("table").getByText("example-login").click();
+    await p.getByText("上下文变化").waitFor();
+    assert.match(await p.locator(".usage-grid").innerText(), /12,500/);
+    assert.equal(await p.locator(".usage-chart .compact").count(), 1);
+    assert.equal(await p.locator(".change").count(), 2);
+    assert.equal(diffRequests, 0);
+    await p.getByText("查看差异").first().click();
+    assert.match(await p.locator("pre.patch").innerText(), /return user\?\.id/);
+    await p.getByText("查看逐次记录", { exact: false }).click();
+    assert.match(await p.locator(".review table").innerText(), /-9,100/);
+    await p.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.equal(diffRequests, 1);
     assert.deepEqual(errors, []);
   },
 );
