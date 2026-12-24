@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"embed"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -23,24 +22,27 @@ import (
 var assets embed.FS
 
 type Call struct {
-	Files    []fileEdit `json:"files,omitempty"`
-	location patchLocation
-	Output   *int64  `json:"outputBytes,omitempty"`
-	Duration *int64  `json:"durationMs,omitempty"`
-	Pending  bool    `json:"pending,omitempty"`
-	ID       int64   `json:"id"`
-	Session  string  `json:"session"`
-	Project  string  `json:"project"`
-	Agent    string  `json:"agent"`
-	Subagent *string `json:"subagent,omitempty"`
-	Tool     string  `json:"tool"`
-	Kind     string  `json:"kind"`
-	OK       *int    `json:"ok"`
-	Exit     *int    `json:"exit"`
-	Turn     int     `json:"turn"`
-	Raw      int64   `json:"raw"`
-	Returned int64   `json:"returned"`
-	At       int64   `json:"at"`
+	Files      []fileEdit `json:"files,omitempty"`
+	location   patchLocation
+	Output     *int64  `json:"outputBytes,omitempty"`
+	Duration   *int64  `json:"durationMs,omitempty"`
+	Pending    bool    `json:"pending,omitempty"`
+	ID         int64   `json:"id"`
+	Session    string  `json:"session"`
+	Project    string  `json:"project"`
+	ProjectID  string  `json:"projectId,omitempty"`
+	SessionKey string  `json:"sessionKey,omitempty"`
+	CallKey    string  `json:"callKey,omitempty"`
+	Agent      string  `json:"agent"`
+	Subagent   *string `json:"subagent,omitempty"`
+	Tool       string  `json:"tool"`
+	Kind       string  `json:"kind"`
+	OK         *int    `json:"ok"`
+	Exit       *int    `json:"exit"`
+	Turn       int     `json:"turn"`
+	Raw        int64   `json:"raw"`
+	Returned   int64   `json:"returned"`
+	At         int64   `json:"at"`
 }
 
 const limit = 5000
@@ -73,10 +75,15 @@ func calls(ctx context.Context, db *sql.DB) ([]Call, bool, error) {
 			return result, true, nil
 		}
 		var c Call
-		if err := rows.Scan(&c.ID, &c.Session, &c.Project, &c.Agent, &c.Subagent, &c.Tool, &c.Kind, &c.OK, &c.Exit, &c.Turn, &c.Raw, &c.Returned, &c.At); err != nil {
+		var worktree string
+		if err := rows.Scan(&c.ID, &c.Session, &worktree, &c.Agent, &c.Subagent, &c.Tool, &c.Kind, &c.OK, &c.Exit, &c.Turn, &c.Raw, &c.Returned, &c.At); err != nil {
 			return nil, false, err
 		}
-		c.Project = projectName(c.Project)
+		c.Project = projectName(worktree)
+		c.ProjectID = projectID(worktree, c.Project)
+		c.SessionKey = sessionKey(c.Agent, c.ProjectID, c.Session)
+		// The journal only exposes event seq as a stable reference.
+		c.CallKey = callKey(c.SessionKey, "seq:"+strconv.FormatInt(c.ID, 10))
 		result = append(result, c)
 	}
 	return result, false, rows.Err()
@@ -90,41 +97,9 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 		panic(err)
 	}
 	mux := http.NewServeMux()
-	if sessions != nil {
-		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
-	}
+	registerReviewRoutes(mux, db, sessions)
+	registerAnalysisRoutes(mux, db, sessions)
 	mux.Handle("GET /", http.FileServerFS(web))
-	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if sessions != nil {
-			snapshot, err := sessions.snapshot(r.Context())
-			if err != nil {
-				http.Error(w, "无法读取 Codex 会话目录，请检查目录是否存在、访问权限或 -sessions 参数。", http.StatusServiceUnavailable)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(snapshot)
-			return
-		}
-		var data any
-		var truncated bool
-		if db == nil {
-			sample, _ := assets.ReadFile("demo/events.json")
-			data = json.RawMessage(sample)
-		} else {
-			ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-			defer cancel()
-			records, more, err := calls(ctx, db)
-			if err != nil {
-				log.Print(err)
-				http.Error(w, "无法读取事件。请检查数据库路径、权限和 Context Mode 表结构。", http.StatusServiceUnavailable)
-				return
-			}
-			data, truncated = records, more
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"demo": db == nil, "calls": data, "truncated": truncated})
-	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
 			http.Error(w, "local access only", http.StatusForbidden)

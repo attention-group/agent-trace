@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronDown, FileDiff, Activity } from "lucide-react";
+import { ChevronDown, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, contextStats, time, date } from "./trace";
 import "./review.css";
 
@@ -105,7 +105,6 @@ export function Files({ calls }: { calls: Call[] }) {
 
 export function SessionReview({ calls, points }: { calls: Call[]; points: Observation[] }) {
   const { rows, latest, peak, compactions, largest } = contextStats(points);
-  const count = calls.reduce((n, c) => n + (c.files?.length ?? 0), 0);
   const [hover, setHover] = useState<number>();
   const active = hover == null ? latest : rows[hover];
   return (
@@ -218,13 +217,6 @@ export function SessionReview({ calls, points }: { calls: Call[]; points: Observ
             </div>
           </details>
         )}
-      </section>
-      <section className="review-box">
-        <h2 className="flex">
-          <FileDiff size={17} />
-          文件修改 <small>{count} 条</small>
-        </h2>
-        <Files calls={calls} />
       </section>
     </div>
   );

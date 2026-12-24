@@ -23,10 +23,12 @@ import {
 } from "lucide-react";
 import {
   agent,
+  callKey,
   date,
   failures,
   bytes,
   duration,
+  recent,
   sessionKey,
   sessionGroups,
   type Session,
@@ -44,6 +46,7 @@ import { Charts, Metrics } from "./Charts";
 import "./style.css";
 
 import { Files, SessionReview } from "./SessionReview";
+import { ReviewPanel } from "./ReviewPanel";
 const pages = ["运行概览", "会话记录", "工具分析"] as const;
 const icons = [LayoutDashboard, MessagesSquare, Wrench];
 const toolIcons: Record<string, typeof Terminal> = {
@@ -111,7 +114,7 @@ function Timeline({
 }: {
   calls: Call[];
   heading: string;
-  inspect: (id: number) => void;
+  inspect: (c: Call) => void;
   ascending?: boolean;
   local: boolean;
 }) {
@@ -192,7 +195,7 @@ function Timeline({
           </thead>
           <tbody>
             {visible.slice(0, count).map((c) => (
-              <tr key={c.id} onClick={() => inspect(c.id)}>
+              <tr key={callKey(c)} onClick={() => inspect(c)}>
                 <td>
                   {days ? date(c.at).slice(5) + " " : ""}
                   {time(c.at)}
@@ -235,7 +238,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
   const [session, setSession] = useState("");
   const [tool, setTool] = useState("");
   const [info, setInfo] = useState(false);
-  const [id, setId] = useState<number>();
+  const [located, setLocated] = useState<string>();
   const [keyword, setKeyword] = useState("");
   const local = data.source === "codex";
   const all = data.calls;
@@ -247,16 +250,24 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
   );
   const selected = sessions.find(({ head }) => sessionKey(head) === session);
   const active = selected?.calls || (tool ? calls.filter((c) => c.tool === tool) : calls);
-  const current = all.find((c) => c.id === id);
+  const current = all.find((c) => callKey(c) === located);
   const go = (p: number, s = "", t = "") => {
     setPage(p);
     setSession(s);
     setTool(t);
     setKeyword("");
-    setId(undefined);
+    setLocated(undefined);
     window.scrollTo(0, 0);
   };
-  const openSession = (c: Session) => go(1, sessionKey(c));
+  // Locate by stable key: the session list may reorder without losing selection.
+  const locateSession = (key: string) => {
+    if (sessions.some(({ head }) => sessionKey(head) === key)) go(1, key);
+  };
+  const locateCall = (key: string) => {
+    if (all.some((c) => callKey(c) === key)) setLocated(key);
+  };
+  const openSession = (c: Session) => locateSession(sessionKey(c));
+  const inspect = (c: Call) => locateCall(callKey(c));
   const opening = selected?.points[0];
   const first = opening && opening.at < (active.at(-1)?.at ?? Infinity) ? opening : active.at(-1);
   const last = selected?.head ?? active[0];
@@ -379,7 +390,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 key={project}
                 calls={calls}
                 heading="调用记录"
-                inspect={setId}
+                inspect={inspect}
               />
             </>
           ) : page === 1 && !selected ? (
@@ -496,7 +507,16 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 </div>
               )}
               {local && selected && (
-                <SessionReview key={session} calls={selected.calls} points={selected.points} />
+                <div className="review">
+                  {/* 分析模块（B）：上下文用量趋势 */}
+                  <SessionReview
+                    key={"analysis:" + session}
+                    calls={selected.calls}
+                    points={selected.points}
+                  />
+                  {/* 复盘模块（A）：文件修改与差异回看 */}
+                  <ReviewPanel key={"review:" + session} calls={selected.calls} />
+                </div>
               )}
               <Timeline
                 local={local}
@@ -504,7 +524,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 calls={active}
                 heading={selected ? "会话时间线" : "工具调用"}
                 ascending={!!selected}
-                inspect={setId}
+                inspect={inspect}
               />
             </>
           )}
@@ -538,7 +558,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
         </Dialog>
       )}
       {current && (
-        <Dialog heading="调用详情" close={() => setId(undefined)}>
+        <Dialog heading="调用详情" close={() => setLocated(undefined)}>
           <h3>{summary(current)}</h3>
           <dl>
             {Object.entries({
@@ -588,7 +608,7 @@ function App() {
       const response = await fetch("/api/calls");
       if (!response.ok) throw Error(await response.text());
       const snap: Snapshot = await response.json();
-      snap.calls.sort((a, b) => b.at - a.at || b.id - a.id);
+      snap.calls.sort(recent);
       setData(snap);
       setError("");
     } catch (e) {

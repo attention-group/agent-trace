@@ -19,15 +19,17 @@ type usageInfo struct {
 }
 
 type observation struct {
-	Session   string `json:"session"`
-	Project   string `json:"project"`
-	At        int64  `json:"at"`
-	Turn      int    `json:"turn"`
-	Input     *int64 `json:"input,omitempty"`
-	Cached    *int64 `json:"cached,omitempty"`
-	Output    *int64 `json:"output,omitempty"`
-	Window    int64  `json:"window,omitempty"`
-	Compacted bool   `json:"compacted,omitempty"`
+	Session    string `json:"session"`
+	Project    string `json:"project"`
+	ProjectID  string `json:"projectId,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
+	At         int64  `json:"at"`
+	Turn       int    `json:"turn"`
+	Input      *int64 `json:"input,omitempty"`
+	Cached     *int64 `json:"cached,omitempty"`
+	Output     *int64 `json:"output,omitempty"`
+	Window     int64  `json:"window,omitempty"`
+	Compacted  bool   `json:"compacted,omitempty"`
 }
 
 type contextHistory struct {
@@ -53,7 +55,8 @@ func (r *rollout) observe(e event) {
 	if err != nil {
 		return
 	}
-	point := observation{Session: r.session, Project: r.project, At: at.UnixMilli(), Turn: r.turn}
+	pid, skey := r.keys()
+	point := observation{Session: r.session, Project: r.project, ProjectID: pid, SessionKey: skey, At: at.UnixMilli(), Turn: r.turn}
 	var u usage
 	source := e.Type
 	switch {

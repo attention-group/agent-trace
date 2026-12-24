@@ -1,6 +1,8 @@
 export type Observation = {
   session: string;
   project: string;
+  projectId?: string;
+  sessionKey?: string;
   at: number;
   turn: number;
   input?: number;
@@ -22,6 +24,9 @@ export type Call = {
   id: number;
   session: string;
   project: string;
+  projectId?: string;
+  sessionKey?: string;
+  callKey?: string;
   agent: string;
   subagent?: string;
   tool: string;
@@ -58,8 +63,23 @@ export function group(calls: Call[], key: (c: Call) => string) {
   return [...groups.values()];
 }
 
-export type Session = Pick<Call, "project" | "session" | "agent" | "title" | "at">;
-export const sessionKey = (c: Session) => JSON.stringify([c.project, c.session, c.agent]);
+export type Session = Pick<
+  Call,
+  "project" | "session" | "agent" | "title" | "at" | "sessionKey"
+>;
+// Prefer the stable session key from the Go snapshot. Older payloads without
+// keys (demo data, stale responses) keep the legacy composite key.
+export const sessionKey = (c: Session) =>
+  c.sessionKey || JSON.stringify([c.project, c.session, c.agent]);
+// Call-level locator used for selection and refresh. Numeric IDs remain only
+// as a fallback for legacy payloads; new snapshots always carry callKey.
+export const callKey = (c: Pick<Call, "id" | "callKey">) => c.callKey || "id:" + c.id;
+// Descending by time, then by stable key; legacy rows tie-break by numeric ID.
+export function recent(a: Call, b: Call) {
+  if (a.at !== b.at) return b.at - a.at;
+  if (a.callKey && b.callKey && a.callKey !== b.callKey) return a.callKey < b.callKey ? 1 : -1;
+  return b.id - a.id;
+}
 export const title = (c: Session) => c.title || c.session || "未命名会话";
 export const summary = (c: Call) =>
   c.files?.map((f) => f.path + (f.moveTo ? " → " + f.moveTo : "")).join("、") ||

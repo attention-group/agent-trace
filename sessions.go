@@ -32,6 +32,16 @@ type rollout struct {
 	turn                     int
 	records                  map[string]*Call
 	skipped                  int
+	// unkeyed counts tool events without a call ID. They stay source-only
+	// events and never become calls or receive a callKey.
+	unkeyed int
+}
+
+// keys derives the stable keys for the rollout's current project and session.
+func (r *rollout) keys() (pid, skey string) {
+	pid = projectID(r.cwd, r.project)
+	skey = sessionKey("codex", pid, r.session)
+	return pid, skey
 }
 
 func sessionDir(dir string) (string, error) {
@@ -55,6 +65,7 @@ type sessionSnapshot struct {
 	Truncated bool          `json:"truncated"`
 	Calls     []Call        `json:"calls"`
 	Skipped   int           `json:"skipped"`
+	Unkeyed   int           `json:"unkeyed,omitempty"`
 }
 
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
@@ -63,8 +74,7 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	result := sessionSnapshot{Source: "codex", Calls: []Call{}}
 	next := make(map[string]*rollout)
 	// A copied rollout can contain the same session and call IDs.
-	type key struct{ session, id string }
-	seen := make(map[key]int)
+	seen := make(map[string]int)
 	histories := make(map[string][]observation)
 	err := filepath.WalkDir(s.dir, func(path string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -92,12 +102,26 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 			return nil
 		}
 		next[path] = file
-		if len(file.history.points) > len(histories[file.session]) {
-			histories[file.session] = file.history.points
+		points := make(map[string][]observation)
+		for _, point := range file.history.points {
+			k := point.SessionKey
+			if k == "" {
+				k = legacySessionKey(point.Project, point.Session, "codex")
+			}
+			points[k] = append(points[k], point)
+		}
+		for k, pts := range points {
+			if len(pts) > len(histories[k]) {
+				histories[k] = pts
+			}
 		}
 		result.Skipped += file.skipped
+		result.Unkeyed += file.unkeyed
 		for id, c := range file.records {
-			k := key{c.Session, id}
+			k := c.CallKey
+			if k == "" {
+				k = c.SessionKey + "\x00" + id
+			}
 			if i, ok := seen[k]; ok {
 				if result.Calls[i].Pending && !c.Pending {
 					result.Calls[i] = *c
@@ -118,10 +142,13 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	}
 	sort.Slice(result.Calls, func(i, j int) bool {
 		a, b := result.Calls[i], result.Calls[j]
-		if a.At == b.At {
-			return a.ID > b.ID
+		if a.At != b.At {
+			return a.At > b.At
 		}
-		return a.At > b.At
+		if a.CallKey != b.CallKey {
+			return a.CallKey > b.CallKey
+		}
+		return a.ID > b.ID
 	})
 	return result, nil
 }
@@ -250,7 +277,9 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 				id = p.Item.ID
 			}
 			if id == "" || r.session == "" {
-				return false
+				// Without a call ID the record stays a source event only.
+				r.unkeyed++
+				return true
 			}
 			c := r.records[id]
 			if c == nil {
@@ -259,7 +288,8 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 					return false
 				}
 				*nextID++
-				c = &Call{ID: *nextID, Session: r.session, Project: r.project, Agent: "codex", Tool: "apply_patch", Kind: "edit", Turn: r.turn, At: at.UnixMilli()}
+				pid, skey := r.keys()
+				c = &Call{ID: *nextID, Session: r.session, Project: r.project, ProjectID: pid, SessionKey: skey, CallKey: callKey(skey, id), Agent: "codex", Tool: "apply_patch", Kind: "edit", Turn: r.turn, At: at.UnixMilli()}
 				r.records[id] = c
 			}
 			r.recordPatch(c, e, line)
@@ -291,8 +321,13 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 	case "response_item":
 		switch p.Type {
 		case "function_call", "custom_tool_call":
-			if r.session == "" || p.Call == "" || p.Name == "" {
+			if r.session == "" || p.Name == "" {
 				return false
+			}
+			if p.Call == "" {
+				// Without a call ID the record stays a source event only.
+				r.unkeyed++
+				return true
 			}
 			if r.records[p.Call] != nil {
 				return true
@@ -309,7 +344,8 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 			case "exec_command", "shell_command", "shell":
 				kind = "cmd"
 			}
-			r.records[p.Call] = &Call{ID: *nextID, Session: r.session, Project: r.project, Tool: p.Name, Agent: "codex", Kind: kind, At: at.UnixMilli(), Turn: r.turn, Pending: true}
+			pid, skey := r.keys()
+			r.records[p.Call] = &Call{ID: *nextID, Session: r.session, Project: r.project, ProjectID: pid, SessionKey: skey, CallKey: callKey(skey, p.Call), Tool: p.Name, Agent: "codex", Kind: kind, At: at.UnixMilli(), Turn: r.turn, Pending: true}
 			if kind == "edit" {
 				r.recordPatch(r.records[p.Call], e, line)
 			}
