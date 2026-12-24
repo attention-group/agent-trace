@@ -103,13 +103,11 @@ export function Files({ calls }: { calls: Call[] }) {
   );
 }
 
-export function SessionReview({ calls, points }: { calls: Call[]; points: Observation[] }) {
+export function UsageReview({ points }: { points: Observation[] }) {
   const { rows, latest, peak, compactions, largest } = contextStats(points);
-  const count = calls.reduce((n, c) => n + (c.files?.length ?? 0), 0);
   const [hover, setHover] = useState<number>();
   const active = hover == null ? latest : rows[hover];
   return (
-    <div className="review">
       <section className="review-box">
         <div className="between">
           <h2 className="flex">
@@ -219,6 +217,12 @@ export function SessionReview({ calls, points }: { calls: Call[]; points: Observ
           </details>
         )}
       </section>
+  );
+}
+
+export function FileReview({ calls }: { calls: Call[] }) {
+  const count = calls.reduce((n, c) => n + (c.files?.length ?? 0), 0);
+  return (
       <section className="review-box">
         <h2 className="flex">
           <FileDiff size={17} />
@@ -226,6 +230,5 @@ export function SessionReview({ calls, points }: { calls: Call[]; points: Observ
         </h2>
         <Files calls={calls} />
       </section>
-    </div>
   );
 }

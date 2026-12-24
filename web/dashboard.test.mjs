@@ -121,6 +121,34 @@ test(
 );
 
 test(
+  "keep the selected session when a namesake project moves ahead",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, errors, url, logs } = await openDashboard(t, []);
+    const rollout = (root, name, second) =>
+      JSON.stringify({ type: "session_meta", payload: { id: "same", cwd: root + "/shop" } }) +
+      "\n" +
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-01-01T00:00:0" + second + "Z",
+        payload: { type: "function_call", name, call_id: "shared" },
+      }) + "\n";
+    await writeFile(join(logs, "b.jsonl"), rollout("/one", "first_tool", 1));
+    await p.goto(url);
+    await p.getByRole("navigation").getByText("会话记录").click();
+    await p.getByRole("table").getByText("same").click();
+    await p.getByText("会话时间线").waitFor();
+    await writeFile(join(logs, "a.jsonl"), rollout("/two", "second_tool", 2));
+    await p.getByRole("button", { name: "刷新" }).click();
+    await p.locator(".recent button.selected:nth-of-type(2)").waitFor();
+    assert.equal(await p.locator("tbody tr").count(), 1);
+    assert.match(await p.locator("tbody").innerText(), /first_tool/);
+    assert.equal(await p.getByLabel("选择项目").locator("option").count(), 3);
+    assert.deepEqual(errors, []);
+  },
+);
+
+test(
   "inspect file changes and context without fetching code until requested",
   { timeout: 45000 },
   async (t) => {

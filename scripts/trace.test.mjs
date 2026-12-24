@@ -12,6 +12,17 @@ import {
   sessionKey,
 } from "../web/src/trace.ts";
 
+test("stable keys separate identical session names and join the correct usage", () => {
+  const base = { project: "shop", session: "same", agent: "codex", at: 1 };
+  const a = { ...base, projectId: "p1", sessionKey: "s1" };
+  const b = { ...base, projectId: "p2", sessionKey: "s2" };
+  const rows = sessionGroups([a, b], [{ ...b, at: 2, input: 7 }]);
+  assert.equal(rows.length, 2);
+  assert.equal(sessionKey(rows[0].head), "s2");
+  assert.deepEqual(rows[0].calls, [b]);
+  assert.equal(rows[1].points.length, 0);
+});
+
 test("charge follow-up reads to the same agent run only", () => {
   const run = { session: "a", agent: "codex", raw: 500, returned: 100 };
   const read = { ...run, raw: 0, returned: 150 };

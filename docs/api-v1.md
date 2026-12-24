@@ -1,0 +1,27 @@
+# Agent Trace 共享接口
+
+## D01 已实现
+
+`GET /api/calls` 保留原有字段。在 Codex JSONL 模式下，调用和上下文观测共享以下标识。前端按完整键比较，展示名称不参与关联。
+
+| 字段 | 来源 | 用途 |
+| --- | --- | --- |
+| `projectId` | 会话首个非空 cwd，统一斜杠并去掉末尾分隔符 | 区分同名项目，页面仅在重名时附加六位短码 |
+| `sessionKey` | 宿主、projectId、会话 ID | 关联调用与用量点，刷新重排后保持选择 |
+| `callKey` | sessionKey、原始调用 ID | 调用去重、打开详情，仅出现在调用上 |
+
+键是带类型前缀的字符串数组经 Go JSON 编码后的 SHA-256 十六进制摘要。调用方应视为不透明值。扫描文件名、扫描顺序和数字序号不参与 Codex 键计算。副本优先保留完成态调用和较长的用量历史。缺失调用 ID 的工具记录只在内存中保留源偏移。没有 cwd 时项目归入未指定，无法区分缺失目录且会话 ID 相同的来源。
+
+Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内置演示和旧版响应可缺省新字段，此时按原项目名、会话 ID、助手分组，按数字 id 查看调用。差异仍用 `POST /api/changes/{id}/{index}` 和 `X-Agent-Trace: view-diff`，id 取当前快照的数字值。
+
+`main.go` 统一挂载 `registerTraceRoutes` 和 `registerAnalysisRoutes`，后者预留给 B。`web/src/main.tsx` 的 Board 用 `openSession(sessionKey)` 打开会话，用 `inspect(callKey)` 查看调用。A 维护 Timeline 和 FileReview，B 在 UsageReview 中展示该会话的 points。合成样例 `demo/codex` 的 example-login 应有 4 次调用、7 个有效输入点、1 次压缩。
+
+## 后续索引模式约定
+
+以下接口尚未启用。旧模式查询新会话列表返回 404，服务故障返回 5xx。时间采用 Unix 毫秒，范围为左闭右开，页面按本地时间显示。状态区分成功、失败、未知、未完成。缺失量为 null，实测零保留 0。
+
+- `GET /api/sessions` 按 projectId 过滤，按最近活动时间和 sessionKey 倒序。`GET /api/sessions/{id}/calls` 按开始时间和 callKey 倒序，支持 tool、status 和 callKey。两者返回 `{items, nextCursor}`，limit 默认 25、上限 100，末页游标为 null。游标绑定筛选范围，数据变化时可要求刷新。
+- `GET /api/sessions/{id}/stats` 按整段会话统计，不依赖当前页。会话路径中的 id 使用 sessionKey。
+- `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
+- `GET /api/learning/candidates` 按需建立临时索引。`POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
+- `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。

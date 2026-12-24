@@ -18,6 +18,7 @@ const start = `{"type":"session_meta","payload":{"id":"test-1","cwd":"/private/p
 func TestSessionDirectory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("CODEX_HOME", "")
 	dir, err := sessionDir("")
 	if err != nil || dir != filepath.Join(home, ".codex", "sessions") {
@@ -116,6 +117,34 @@ func TestSessionRefresh(t *testing.T) {
 	}
 	if len(read().Calls) != 1 {
 		t.Fatal("removed file retained")
+	}
+}
+
+func TestProjectScopedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	const point = `{"timestamp":"2025-01-02T00:00:02Z","type":"token_usage_record","payload":{"usage":{"input_tokens":17}}}
+`
+	for name, data := range map[string]string{
+		"a": start + point, "copy": start + point,
+		"b": strings.Replace(start, "/private/", "/other/", 1) + point,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".jsonl"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &sessionReader{dir: dir}
+	snap, err := s.snapshot(t.Context())
+	if err != nil || len(snap.Calls) != 2 || len(snap.Context) != 2 {
+		t.Fatalf("expected one call and observation per project: %+v, %v", snap, err)
+	}
+	a, b := snap.Calls[0], snap.Calls[1]
+	if a.ProjectID == b.ProjectID || a.SessionKey == b.SessionKey || a.CallKey == b.CallKey {
+		t.Fatal("stable keys collided across projects")
+	}
+	for _, point := range snap.Context {
+		if point.sessionKeys != a.sessionKeys && point.sessionKeys != b.sessionKeys {
+			t.Fatal("observation missing its session")
+		}
 	}
 }
 
