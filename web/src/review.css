@@ -20,17 +20,25 @@
 }
 .usage-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px 16px;
   font-size: 12px;
   color: #64748b;
   margin: 18px 0 15px;
+}
+.usage-grid > div {
+  min-width: 0;
 }
 .usage-grid strong {
   display: block;
   font-size: 21px;
   color: #1c2e44;
   margin-top: 4px;
+}
+.usage-grid .usage-source strong {
+  font-size: 14px;
+  line-height: 1.9;
+  overflow-wrap: anywhere;
 }
 .usage-chart {
   height: 100px;

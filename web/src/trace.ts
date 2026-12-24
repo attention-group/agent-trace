@@ -3,6 +3,7 @@ export type Observation = {
   project: string;
   at: number;
   turn: number;
+  source?: string;
   input?: number;
   output?: number;
   cached?: number;
