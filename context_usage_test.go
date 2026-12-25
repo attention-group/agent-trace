@@ -123,3 +123,27 @@ func TestNegativeInputDoesNotConsumeDedupState(t *testing.T) {
 		}
 	})
 }
+
+func TestMissingInputStillUpdatesWindow(t *testing.T) {
+	r := rollout{session: "test", project: "demo"}
+	var seq int64
+	for _, entry := range []string{
+		`"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100},"model_context_window":1000}}`,
+		`"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":2000}}`,
+		`"type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":500}}`,
+	} {
+		if !r.consume([]byte(`{"timestamp":"2025-01-01T00:00:00Z",`+entry+"}"), &seq) {
+			t.Fatal("invalid test record")
+		}
+	}
+	p := r.history.points
+	if len(p) != 2 {
+		t.Fatalf("expected 2 valid points, got %d: %+v", len(p), p)
+	}
+	if p[0].Input == nil || *p[0].Input != 100 || p[0].Window != 1000 {
+		t.Fatalf("unexpected first point: %+v", p[0])
+	}
+	if p[1].Input == nil || *p[1].Input != 500 || p[1].Window != 2000 {
+		t.Fatalf("window update from input-less report lost: %+v", p[1])
+	}
+}

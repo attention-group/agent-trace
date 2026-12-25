@@ -81,11 +81,13 @@ func (r *rollout) observe(e event) {
 		if json.Unmarshal(p.Info, &info) != nil {
 			return
 		}
-		if info.Last.Input == nil || *info.Last.Input < 0 {
-			return
-		}
+		// The window is session configuration, not a sample: keep positive
+		// updates even when this report carries no usable input.
 		if info.Window > 0 {
 			h.window = info.Window
+		}
+		if info.Last.Input == nil || *info.Last.Input < 0 {
+			return
 		}
 		if info.Total.Total > 0 && h.lastTotal == info.Total.Total {
 			return
