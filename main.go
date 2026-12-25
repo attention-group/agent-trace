@@ -48,6 +48,10 @@ type Call struct {
 const limit = 5000
 
 func openJournal(path string) (*sql.DB, error) {
+	return openSQLite(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)")
+}
+
+func openSQLite(path, options string) (*sql.DB, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -56,7 +60,7 @@ func openJournal(path string) (*sql.DB, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)"}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: options}
 	return sql.Open("sqlite", uri.String())
 }
 
@@ -112,6 +116,11 @@ func registerAnalysisRoutes(mux *http.ServeMux) {
 }
 
 func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader) {
+	mux.HandleFunc("GET /api/index/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(sessions.indexStatus())
+	})
 	if sessions != nil {
 		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
 	}
@@ -152,10 +161,14 @@ func main() {
 	port := flag.Int("port", 9527, "local port")
 	path := flag.String("db", "", "read an existing Context Mode context.db instead of Codex sessions")
 	dir := flag.String("sessions", "", "read Codex JSONL from a custom sessions directory")
+	index := flag.String("index", "", "initialize a separate SQLite index for explicit -sessions")
 	demo := flag.Bool("demo", false, "use embedded synthetic calls only")
 	flag.Parse()
 	if (*demo && (*dir != "" || *path != "")) || (*dir != "" && *path != "") {
 		log.Fatal("choose only one of -demo, -db or -sessions")
+	}
+	if *index != "" && *dir == "" {
+		log.Fatal("-index requires -sessions")
 	}
 	var sessions *sessionReader
 	if !*demo && *path == "" {
@@ -164,6 +177,9 @@ func main() {
 			log.Fatal(err)
 		}
 		sessions = &sessionReader{dir: root}
+		if *index != "" {
+			sessions.index = startIndex(*index)
+		}
 	}
 	var db *sql.DB
 	if *path != "" {
