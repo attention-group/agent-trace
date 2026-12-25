@@ -5,6 +5,7 @@ export type Observation = SessionKeys & {
   project: string;
   at: number;
   turn: number;
+  source?: string;
   input?: number;
   output?: number;
   cached?: number;

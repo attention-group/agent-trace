@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, contextStats, time, date } from "./trace";
+import { fmtSource, fmtSources, usageSources, validPoints } from "./usage";
 import "./review.css";
 
 const fmt = (n?: number) => (n == null ? "—" : n.toLocaleString("en-US"));
@@ -106,6 +107,8 @@ export function Files({ calls }: { calls: Call[] }) {
 export function UsageReview({ points }: { points: Observation[] }) {
   const { rows, latest, peak, compactions, largest } = contextStats(points);
   const [hover, setHover] = useState<number>();
+  const valid = validPoints(points);
+  const sources = usageSources(points);
   const active = hover == null ? latest : rows[hover];
   return (
       <section className="review-box">
@@ -116,23 +119,27 @@ export function UsageReview({ points }: { points: Observation[] }) {
           </h2>
           <small>按请求顺序 · Token</small>
         </div>
-        {latest && (
-          <div className="usage-grid">
-            <div>
-              最近输入<strong>{fmt(latest.input)}</strong>
-            </div>
-            <div>
-              输入峰值<strong>{fmt(peak)}</strong>
-            </div>
-            <div>
-              最大单次增长<strong>{signed(largest)}</strong>
-            </div>
-            <div>
-              压缩节点<strong>{compactions}</strong>
-            </div>
+        <div className="usage-grid">
+          <div>
+            最近输入<strong>{latest ? fmt(latest.input) : "未知"}</strong>
           </div>
-        )}
-        {!latest && <p>未记录单次输入 Token，用量未知。已记录 {compactions} 个压缩节点。</p>}
+          <div>
+            输入峰值<strong>{peak == null ? "未知" : fmt(peak)}</strong>
+          </div>
+          <div>
+            最大单次增长<strong>{largest == null ? "未知" : signed(largest)}</strong>
+          </div>
+          <div>
+            压缩节点<strong>{compactions}</strong>
+          </div>
+          <div>
+            有效点数<strong>{valid}</strong>
+          </div>
+          <div className="usage-source">
+            用量来源<strong>{fmtSources(sources)}</strong>
+          </div>
+        </div>
+        {!latest && <p>未记录单次输入 Token，最近输入、峰值与增长显示为未知；压缩事件单独计数。</p>}
         {latest && (
           <>
             <div className="usage-chart" onPointerLeave={() => setHover(undefined)}>
@@ -165,6 +172,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
                     {active.window && active.input != null
                       ? "　输入占窗口 " + ((100 * active.input) / active.window).toFixed(1) + "%"
                       : ""}
+                    {"　来源 " + fmtSource(active)}
                   </>
                 )}
               </div>
@@ -184,7 +192,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
               <table>
                 <thead>
                   <tr>
-                    {["时间", "轮次", "输入", "变化", "缓存输入", "输出", "窗口上限"].map((h) => (
+                    {["时间", "轮次", "输入", "变化", "缓存输入", "输出", "窗口上限", "来源"].map((h) => (
                       <th key={h}>{h}</th>
                     ))}
                   </tr>
@@ -197,7 +205,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
                       </td>
                       <td>{p.turn || "—"}</td>
                       {p.compacted ? (
-                        <td colSpan={5} className="marker">
+                        <td colSpan={6} className="marker">
                           上下文压缩
                         </td>
                       ) : (
@@ -207,6 +215,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
                           <td>{fmt(p.cached)}</td>
                           <td>{fmt(p.output)}</td>
                           <td>{fmt(p.window)}</td>
+                          <td>{fmtSource(p)}</td>
                         </>
                       )}
                     </tr>
