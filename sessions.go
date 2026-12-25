@@ -29,7 +29,8 @@ type sessionReader struct {
 type rollout struct {
 	cwd                      string
 	root                     string
-	unpairedOffsets          []int64
+	unpairedCount            int
+	lastUnpairedOffset       int64
 	history                  contextHistory
 	info                     fs.FileInfo
 	offset                   int64
@@ -65,8 +66,8 @@ func stableKey(parts ...string) string {
 
 func keysForSession(agent, root, session string) sessionKeys {
 	root = strings.ReplaceAll(root, `\`, "/")
-	if len(root) > 1 {
-		root = strings.TrimSuffix(root, "/")
+	for len(root) > 1 && strings.HasSuffix(root, "/") {
+		root = root[:len(root)-1]
 	}
 	project := stableKey("project", root)
 	return sessionKeys{project, stableKey("session", agent, project, session)}
@@ -371,8 +372,9 @@ func (r *rollout) missingID(id string) bool {
 	if id != "" {
 		return false
 	}
-	// Keep the source position without inventing a call or guessing a match.
-	r.unpairedOffsets = append(r.unpairedOffsets, r.offset)
+	// Bound diagnostics even if every record in a long rollout lacks an ID.
+	r.unpairedCount++
+	r.lastUnpairedOffset = r.offset
 	return true
 }
 

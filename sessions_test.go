@@ -148,6 +148,70 @@ func TestProjectScopedSnapshot(t *testing.T) {
 	}
 }
 
+func TestProjectKeySeparators(t *testing.T) {
+	key := func(root string) sessionKeys { return keysForSession("codex", root, "same") }
+	for _, root := range []string{"/one/shop/", "/one/shop//", `\one\shop\\`} {
+		if key(root) != key("/one/shop") {
+			t.Errorf("different keys for %q", root)
+		}
+	}
+	if key("///") != key("/") || key("/") == key("") {
+		t.Fatal("root must remain distinct from an unspecified project")
+	}
+}
+
+func TestKeysIgnoreScanOrder(t *testing.T) {
+	read := func(name string) Call {
+		t.Helper()
+		dir := t.TempDir()
+		for file, data := range map[string]string{
+			name: start, "z": start, "m": strings.Replace(start, "test-1", "other", 1),
+		} {
+			if err := os.WriteFile(filepath.Join(dir, file+".jsonl"), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := (&sessionReader{dir: dir}).snapshot(t.Context())
+		if err != nil || len(snap.Calls) != 2 {
+			t.Fatalf("expected two distinct calls: %+v, %v", snap, err)
+		}
+		for _, c := range snap.Calls {
+			if c.Session == "test-1" {
+				return c
+			}
+		}
+		t.Fatal("missing test-1")
+		return Call{}
+	}
+	a, b := read("a"), read("n")
+	if a.ID == b.ID || a.sessionKeys != b.sessionKeys || a.CallKey != b.CallKey {
+		t.Fatal("only the numeric ID should change with scan order")
+	}
+}
+
+func TestMissingCallID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing.jsonl")
+	const output = `{"type":"response_item","payload":{"type":"function_call_output","output":"ignored"}}
+`
+	const patch = `{"type":"event_msg","payload":{"type":"patch_apply_end","success":true}}
+`
+	prefix := start + strings.Repeat(output, 1000)
+	if err := os.WriteFile(path, []byte(prefix+patch), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &sessionReader{dir: dir}
+	for range 2 {
+		snap, err := s.snapshot(t.Context())
+		if err != nil || snap.Skipped != 0 || len(snap.Calls) != 1 || !snap.Calls[0].Pending {
+			t.Fatalf("unpaired records changed the snapshot: %+v, %v", snap, err)
+		}
+		if r := s.files[path]; r.unpairedCount != 1001 || r.lastUnpairedOffset != int64(len(prefix)) {
+			t.Fatal("expected the count and last source offset to survive refresh")
+		}
+	}
+}
+
 func TestResultEvidence(t *testing.T) {
 	for _, text := range []string{"Process exited with code 2\n", `{"metadata":{"exit_code":2}}`, `{"exit_code":2}`} {
 		c := Call{Kind: "cmd"}

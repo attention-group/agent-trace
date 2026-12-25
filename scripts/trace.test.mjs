@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  callKey,
+  projectKey,
   contextStats,
   sessionGroups,
   saved,
@@ -21,6 +23,16 @@ test("stable keys separate identical session names and join the correct usage", 
   assert.equal(sessionKey(rows[0].head), "s2");
   assert.deepEqual(rows[0].calls, [b]);
   assert.equal(rows[1].points.length, 0);
+});
+
+test("legacy records keep project, session and numeric call identifiers", () => {
+  const c = { project: "shop", session: "same", agent: "codex", id: 12, at: 1 };
+  assert.equal(projectKey(c), "shop");
+  assert.equal(sessionKey(c), JSON.stringify(["shop", "same", "codex"]));
+  assert.equal(callKey(c), 12);
+  const rows = sessionGroups([c], [{ project: "shop", session: "same", at: 2, input: 0 }]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].points[0].input, 0);
 });
 
 test("charge follow-up reads to the same agent run only", () => {
