@@ -27,6 +27,7 @@
 - **有效点数** = 非压缩且 `input != nil` 的观测点数。
 - **用量来源** = 这些有效点的 `source` 去重列表；镜像合并的点同时列出两路来源；没有有效点时显示「未知」。
 - 缺失值与已测零值分开：缺失显示「未知」，`0` 按实测值展示和计数。逐次记录的 `窗口上限` 缺失沿用 `—`。
+- 无效输入（缺失或负数）不更新去重状态：`token_usage_record` 的 `response_id` 和 `token_count` 的累计 `total_tokens` 只在输入有效后记录，随后更正为 `0` 的上报仍计为有效点，重复的有效上报仍只计一次。
 
 ## example-login 对照表
 
@@ -53,6 +54,7 @@ node --test scripts/trace.test.mjs
 npm run build --prefix web
 go build -o bin/agent-trace .
 node --test web/dashboard.test.mjs
+node --test web/usage.test.mjs
 ```
 
 手工核对（隔离 HOME 与 CODEX_HOME，避免读取个人会话）：

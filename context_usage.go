@@ -81,11 +81,11 @@ func (r *rollout) observe(e event) {
 		if json.Unmarshal(p.Info, &info) != nil {
 			return
 		}
+		if info.Last.Input == nil || *info.Last.Input < 0 {
+			return
+		}
 		if info.Window > 0 {
 			h.window = info.Window
-		}
-		if info.Last.Input == nil {
-			return
 		}
 		if info.Total.Total > 0 && h.lastTotal == info.Total.Total {
 			return
@@ -94,7 +94,7 @@ func (r *rollout) observe(e event) {
 		u = info.Last
 	case e.Type == "token_usage_record":
 		source = sourceTokenUsageRecord
-		if json.Unmarshal(p.Usage, &u) != nil || u.Input == nil {
+		if json.Unmarshal(p.Usage, &u) != nil || u.Input == nil || *u.Input < 0 {
 			return
 		}
 		if p.Response != "" {
@@ -110,9 +110,6 @@ func (r *rollout) observe(e event) {
 		return
 	}
 	if !point.Compacted {
-		if *u.Input < 0 {
-			return
-		}
 		point.Input, point.Cached, point.Output, point.Window = u.Input, u.Cached, u.Output, h.window
 		// Some versions emit both forms for one request. Collapse only adjacent
 		// matching reports from different streams, retaining the richer fields.

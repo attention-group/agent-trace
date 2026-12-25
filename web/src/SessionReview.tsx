@@ -106,10 +106,10 @@ export function Files({ calls }: { calls: Call[] }) {
 
 export function SessionReview({ calls, points }: { calls: Call[]; points: Observation[] }) {
   const { rows, latest, peak, compactions, largest } = contextStats(points);
-  const valid = validPoints(points);
-  const sources = usageSources(points);
   const count = calls.reduce((n, c) => n + (c.files?.length ?? 0), 0);
   const [hover, setHover] = useState<number>();
+  const valid = validPoints(points);
+  const sources = usageSources(points);
   const active = hover == null ? latest : rows[hover];
   return (
     <div className="review">

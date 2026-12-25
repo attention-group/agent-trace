@@ -48,3 +48,5 @@ jobs:
         run: go build -o bin/agent-trace .
       - name: Test dashboard in Chrome
         run: node --test web/dashboard.test.mjs
+      - name: Test usage sources in Chrome
+        run: node --test web/usage.test.mjs
