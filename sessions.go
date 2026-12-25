@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,6 +28,9 @@ type sessionReader struct {
 
 type rollout struct {
 	cwd                      string
+	root                     string
+	unpairedCount            int
+	lastUnpairedOffset       int64
 	history                  contextHistory
 	info                     fs.FileInfo
 	offset                   int64
@@ -48,13 +54,37 @@ func sessionDir(dir string) (string, error) {
 	return filepath.Join(home, ".codex", "sessions"), nil
 }
 
+type sessionKeys struct {
+	ProjectID  string `json:"projectId,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
+}
+
+func stableKey(parts ...string) string {
+	data, _ := json.Marshal(parts)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func keysForSession(agent, root, session string) sessionKeys {
+	root = strings.ReplaceAll(root, `\`, "/")
+	for len(root) > 1 && strings.HasSuffix(root, "/") {
+		root = root[:len(root)-1]
+	}
+	project := stableKey("project", root)
+	return sessionKeys{project, stableKey("session", agent, project, session)}
+}
+
+type sessionObservation struct {
+	sessionKeys
+	observation
+}
+
 type sessionSnapshot struct {
-	Context   []observation `json:"context,omitempty"`
-	Source    string        `json:"source"`
-	Demo      bool          `json:"demo"`
-	Truncated bool          `json:"truncated"`
-	Calls     []Call        `json:"calls"`
-	Skipped   int           `json:"skipped"`
+	Context   []sessionObservation `json:"context,omitempty"`
+	Source    string               `json:"source"`
+	Demo      bool                 `json:"demo"`
+	Truncated bool                 `json:"truncated"`
+	Calls     []Call               `json:"calls"`
+	Skipped   int                  `json:"skipped"`
 }
 
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
@@ -63,9 +93,8 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	result := sessionSnapshot{Source: "codex", Calls: []Call{}}
 	next := make(map[string]*rollout)
 	// A copied rollout can contain the same session and call IDs.
-	type key struct{ session, id string }
-	seen := make(map[key]int)
-	histories := make(map[string][]observation)
+	seen := make(map[string]int)
+	histories := make(map[sessionKeys][]observation)
 	err := filepath.WalkDir(s.dir, func(path string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -92,12 +121,17 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 			return nil
 		}
 		next[path] = file
-		if len(file.history.points) > len(histories[file.session]) {
-			histories[file.session] = file.history.points
+		keys := keysForSession("codex", file.root, file.session)
+		if len(file.history.points) > len(histories[keys]) {
+			histories[keys] = file.history.points
 		}
 		result.Skipped += file.skipped
 		for id, c := range file.records {
-			k := key{c.Session, id}
+			if c.sessionKeys != keys {
+				c.sessionKeys = keys
+				c.CallKey = stableKey("call", keys.SessionKey, id)
+			}
+			k := c.CallKey
 			if i, ok := seen[k]; ok {
 				if result.Calls[i].Pending && !c.Pending {
 					result.Calls[i] = *c
@@ -113,13 +147,15 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 		return result, err
 	}
 	s.files = next
-	for _, points := range histories {
-		result.Context = append(result.Context, points...)
+	for keys, points := range histories {
+		for _, point := range points {
+			result.Context = append(result.Context, sessionObservation{keys, point})
+		}
 	}
 	sort.Slice(result.Calls, func(i, j int) bool {
 		a, b := result.Calls[i], result.Calls[j]
 		if a.At == b.At {
-			return a.ID > b.ID
+			return a.CallKey > b.CallKey
 		}
 		return a.At > b.At
 	})
@@ -229,19 +265,13 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 				r.session = p.Session
 			}
 		}
-		if p.Cwd != "" {
-			r.cwd = p.Cwd
-			r.project = projectName(p.Cwd)
-		}
+		r.setCwd(p.Cwd)
 	case "turn_context":
 		if p.Turn == "" || p.Turn != r.turnID {
 			r.turn++
 			r.turnID = p.Turn
 		}
-		if p.Cwd != "" {
-			r.cwd = p.Cwd
-			r.project = projectName(p.Cwd)
-		}
+		r.setCwd(p.Cwd)
 	case "event_msg":
 		// Older logs store patch results as a path map. Newer ones use FileChange items.
 		if p.Type == "patch_apply_end" || (p.Type == "item_completed" && p.Item.Type == "FileChange") {
@@ -249,7 +279,10 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 			if id == "" {
 				id = p.Item.ID
 			}
-			if id == "" || r.session == "" {
+			if r.missingID(id) {
+				return true
+			}
+			if r.session == "" {
 				return false
 			}
 			c := r.records[id]
@@ -276,6 +309,9 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 		}
 		switch p.Type {
 		case "exec_command_end":
+			if r.missingID(p.Call) {
+				return true
+			}
 			if c := r.records[p.Call]; c != nil {
 				c.finish(p.Exit, "")
 			}
@@ -291,7 +327,10 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 	case "response_item":
 		switch p.Type {
 		case "function_call", "custom_tool_call":
-			if r.session == "" || p.Call == "" || p.Name == "" {
+			if r.missingID(p.Call) {
+				return true
+			}
+			if r.session == "" || p.Name == "" {
 				return false
 			}
 			if r.records[p.Call] != nil {
@@ -314,6 +353,9 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 				r.recordPatch(r.records[p.Call], e, line)
 			}
 		case "function_call_output", "custom_tool_call_output":
+			if r.missingID(p.Call) {
+				return true
+			}
 			if c := r.records[p.Call]; c != nil {
 				c.completeOutput(p.Output)
 				if at, err := time.Parse(time.RFC3339Nano, e.Timestamp); err == nil && c.Duration == nil && at.UnixMilli() >= c.At {
@@ -324,4 +366,26 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 		}
 	}
 	return true
+}
+
+func (r *rollout) missingID(id string) bool {
+	if id != "" {
+		return false
+	}
+	// Bound diagnostics even if every record in a long rollout lacks an ID.
+	r.unpairedCount++
+	r.lastUnpairedOffset = r.offset
+	return true
+}
+
+func (r *rollout) setCwd(cwd string) {
+	if cwd == "" {
+		return
+	}
+	r.cwd = cwd
+	// A later turn may run in a subdirectory of the original project.
+	if r.root == "" {
+		r.root = cwd
+		r.project = projectName(cwd)
+	}
 }

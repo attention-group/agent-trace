@@ -23,6 +23,8 @@ import (
 var assets embed.FS
 
 type Call struct {
+	sessionKeys
+	CallKey  string     `json:"callKey,omitempty"`
 	Files    []fileEdit `json:"files,omitempty"`
 	location patchLocation
 	Output   *int64  `json:"outputBytes,omitempty"`
@@ -76,6 +78,8 @@ func calls(ctx context.Context, db *sql.DB) ([]Call, bool, error) {
 		if err := rows.Scan(&c.ID, &c.Session, &c.Project, &c.Agent, &c.Subagent, &c.Tool, &c.Kind, &c.OK, &c.Exit, &c.Turn, &c.Raw, &c.Returned, &c.At); err != nil {
 			return nil, false, err
 		}
+		c.sessionKeys = keysForSession(c.Agent, c.Project, c.Session)
+		c.CallKey = stableKey("journal", c.SessionKey, strconv.FormatInt(c.ID, 10))
 		c.Project = projectName(c.Project)
 		result = append(result, c)
 	}
@@ -90,10 +94,27 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 		panic(err)
 	}
 	mux := http.NewServeMux()
+	registerTraceRoutes(mux, db, sessions)
+	registerAnalysisRoutes(mux)
+	mux.Handle("GET /", http.FileServerFS(web))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
+			http.Error(w, "local access only", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func registerAnalysisRoutes(mux *http.ServeMux) {
+	// Analysis currently uses the context observations in /api/calls.
+}
+
+func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader) {
 	if sessions != nil {
 		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
 	}
-	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if sessions != nil {
@@ -124,14 +145,6 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"demo": db == nil, "calls": data, "truncated": truncated})
-	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
-			http.Error(w, "local access only", http.StatusForbidden)
-			return
-		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-		mux.ServeHTTP(w, r)
 	})
 }
 

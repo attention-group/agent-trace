@@ -1,4 +1,6 @@
-export type Observation = {
+type SessionKeys = { projectId?: string; sessionKey?: string };
+
+export type Observation = SessionKeys & {
   session: string;
   project: string;
   at: number;
@@ -17,7 +19,8 @@ export type FileEdit = {
   removed: number;
   hasDiff: boolean;
 };
-export type Call = {
+export type Call = SessionKeys & {
+  callKey?: string;
   files?: FileEdit[];
   id: number;
   session: string;
@@ -58,8 +61,11 @@ export function group(calls: Call[], key: (c: Call) => string) {
   return [...groups.values()];
 }
 
-export type Session = Pick<Call, "project" | "session" | "agent" | "title" | "at">;
-export const sessionKey = (c: Session) => JSON.stringify([c.project, c.session, c.agent]);
+export type Session = SessionKeys & Pick<Call, "project" | "session" | "agent" | "title" | "at">;
+export const projectKey = (c: SessionKeys & { project: string }) => c.projectId || c.project;
+export const sessionKey = (c: Session) =>
+  c.sessionKey || JSON.stringify([projectKey(c), c.session, c.agent]);
+export const callKey = (c: Call) => c.callKey || c.id;
 export const title = (c: Session) => c.title || c.session || "未命名会话";
 export const summary = (c: Call) =>
   c.files?.map((f) => f.path + (f.moveTo ? " → " + f.moveTo : "")).join("、") ||
@@ -86,7 +92,7 @@ export const sum = (calls: Call[], key: "returned" | "raw") =>
 export const failures = (calls: Call[]) => calls.filter((c) => c.ok === 0).length;
 export function saved(calls: Call[]) {
   // Follow ctx_stats: retrieval overhead offsets savings within each agent run.
-  const runs = group(calls, (c) => JSON.stringify([c.session, c.agent, c.subagent]));
+  const runs = group(calls, (c) => JSON.stringify([c.sessionKey || c.session, c.agent, c.subagent]));
   return runs.reduce((n, g) => n + Math.max(0, sum(g, "raw") - sum(g, "returned")), 0);
 }
 export function size(n: number) {

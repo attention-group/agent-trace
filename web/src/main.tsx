@@ -27,9 +27,10 @@ import {
   failures,
   bytes,
   duration,
+  callKey,
+  projectKey,
   sessionKey,
   sessionGroups,
-  type Session,
   size,
   status,
   sum,
@@ -43,7 +44,7 @@ import {
 import { Charts, Metrics } from "./Charts";
 import "./style.css";
 
-import { Files, SessionReview } from "./SessionReview";
+import { Files, FileReview, UsageReview } from "./SessionReview";
 const pages = ["运行概览", "会话记录", "工具分析"] as const;
 const icons = [LayoutDashboard, MessagesSquare, Wrench];
 const toolIcons: Record<string, typeof Terminal> = {
@@ -111,7 +112,7 @@ function Timeline({
 }: {
   calls: Call[];
   heading: string;
-  inspect: (id: number) => void;
+  inspect: (key: string | number) => void;
   ascending?: boolean;
   local: boolean;
 }) {
@@ -192,7 +193,7 @@ function Timeline({
           </thead>
           <tbody>
             {visible.slice(0, count).map((c) => (
-              <tr key={c.id} onClick={() => inspect(c.id)}>
+              <tr key={callKey(c)} onClick={() => inspect(callKey(c))}>
                 <td>
                   {days ? date(c.at).slice(5) + " " : ""}
                   {time(c.at)}
@@ -235,28 +236,39 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
   const [session, setSession] = useState("");
   const [tool, setTool] = useState("");
   const [info, setInfo] = useState(false);
-  const [id, setId] = useState<number>();
+  const [inspected, inspect] = useState<string | number>();
   const [keyword, setKeyword] = useState("");
   const local = data.source === "codex";
   const all = data.calls;
-  const calls = all.filter((c) => !project || c.project === project);
   const observations = data.context ?? [];
+  const projects = new Map([...all, ...observations].map((c) => [projectKey(c), c.project]));
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const name of projects.values()) {
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
+  }
+  const label = (key: string) => {
+    const name = projects.get(key);
+    return name && duplicates.has(name) ? name + " · " + key.slice(0, 6) : name;
+  };
+  const calls = all.filter((c) => !project || projectKey(c) === project);
   const sessions = sessionGroups(
     calls,
-    observations.filter((p) => !project || p.project === project),
+    observations.filter((p) => !project || projectKey(p) === project),
   );
   const selected = sessions.find(({ head }) => sessionKey(head) === session);
   const active = selected?.calls || (tool ? calls.filter((c) => c.tool === tool) : calls);
-  const current = all.find((c) => c.id === id);
+  const current = all.find((c) => callKey(c) === inspected);
   const go = (p: number, s = "", t = "") => {
     setPage(p);
     setSession(s);
     setTool(t);
     setKeyword("");
-    setId(undefined);
+    inspect(undefined);
     window.scrollTo(0, 0);
   };
-  const openSession = (c: Session) => go(1, sessionKey(c));
+  const openSession = (key: string) => go(1, key);
   const opening = selected?.points[0];
   const first = opening && opening.at < (active.at(-1)?.at ?? Infinity) ? opening : active.at(-1);
   const last = selected?.head ?? active[0];
@@ -292,7 +304,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
             <button
               className={session === sessionKey(c) ? "selected" : ""}
               key={sessionKey(c)}
-              onClick={() => openSession(c)}
+              onClick={() => openSession(sessionKey(c))}
             >
               <MessageSquare size={15} />
               <span>{title(c)}</span>
@@ -313,7 +325,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
           <div className="flex">
             <label className="picker flex">
               <FolderGit2 size={17} />
-              {project || "全部项目"}
+              {label(project) || "全部项目"}
               <ChevronDown size={14} />
               <select
                 aria-label="选择项目"
@@ -324,8 +336,8 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 }}
               >
                 <option value="">全部项目</option>
-                {[...new Set([...all, ...observations].map((c) => c.project))].map((p) => (
-                  <option key={p}>{p}</option>
+                {[...projects.keys()].map((p) => (
+                  <option key={p} value={p}>{label(p)}</option>
                 ))}
               </select>
             </label>
@@ -379,7 +391,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 key={project}
                 calls={calls}
                 heading="调用记录"
-                inspect={setId}
+                inspect={inspect}
               />
             </>
           ) : page === 1 && !selected ? (
@@ -420,11 +432,11 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                       )
                       .map(({ head: c, calls: g }) => {
                         return (
-                          <tr key={sessionKey(c)} onClick={() => openSession(c)}>
+                          <tr key={sessionKey(c)} onClick={() => openSession(sessionKey(c))}>
                             <td>
                               <button>{title(c)}</button>
                             </td>
-                            <td>{c.project}</td>
+                            <td>{label(projectKey(c))}</td>
                             <td>{agent(c)}</td>
                             <td>
                               {date(c.at)} {time(c.at)}
@@ -492,11 +504,14 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
             <>
               {selected && (
                 <div className="meta">
-                  {selected.head.project}　/　{agent(selected.head)}　/　{selected.head.session}
+                  {label(projectKey(selected.head))}　/　{agent(selected.head)}　/　{selected.head.session}
                 </div>
               )}
               {local && selected && (
-                <SessionReview key={session} calls={selected.calls} points={selected.points} />
+                <div className="review" key={session}>
+                  <UsageReview points={selected.points} />
+                  <FileReview calls={selected.calls} />
+                </div>
               )}
               <Timeline
                 local={local}
@@ -504,7 +519,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
                 calls={active}
                 heading={selected ? "会话时间线" : "工具调用"}
                 ascending={!!selected}
-                inspect={setId}
+                inspect={inspect}
               />
             </>
           )}
@@ -538,13 +553,13 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
         </Dialog>
       )}
       {current && (
-        <Dialog heading="调用详情" close={() => setId(undefined)}>
+        <Dialog heading="调用详情" close={() => inspect(undefined)}>
           <h3>{summary(current)}</h3>
           <dl>
             {Object.entries({
               工具: current.tool,
               会话: title(current),
-              项目: current.project,
+              项目: label(projectKey(current)),
               助手: [agent(current), current.subagent].filter(Boolean).join(" / "),
               时间: date(current.at) + " " + time(current.at),
               轮次: current.turn || "未记录",
@@ -569,7 +584,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
           ) : (
             !data.demo && <p>已隐藏原始命令及输出内容。</p>
           )}
-          <button className="primary" onClick={() => openSession(current)}>
+          <button className="primary" onClick={() => openSession(sessionKey(current))}>
             查看会话时间线 <ChevronRight size={15} />
           </button>
         </Dialog>
@@ -588,7 +603,9 @@ function App() {
       const response = await fetch("/api/calls");
       if (!response.ok) throw Error(await response.text());
       const snap: Snapshot = await response.json();
-      snap.calls.sort((a, b) => b.at - a.at || b.id - a.id);
+      snap.calls.sort((a, b) =>
+        b.at - a.at || (a.callKey && b.callKey ? b.callKey.localeCompare(a.callKey) : b.id - a.id),
+      );
       setData(snap);
       setError("");
     } catch (e) {

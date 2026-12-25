@@ -18,6 +18,7 @@ const start = `{"type":"session_meta","payload":{"id":"test-1","cwd":"/private/p
 func TestSessionDirectory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("CODEX_HOME", "")
 	dir, err := sessionDir("")
 	if err != nil || dir != filepath.Join(home, ".codex", "sessions") {
@@ -116,6 +117,98 @@ func TestSessionRefresh(t *testing.T) {
 	}
 	if len(read().Calls) != 1 {
 		t.Fatal("removed file retained")
+	}
+}
+
+func TestProjectScopedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	const point = `{"timestamp":"2025-01-02T00:00:02Z","type":"token_usage_record","payload":{"usage":{"input_tokens":17}}}
+`
+	for name, data := range map[string]string{
+		"a": start + point, "copy": start + point,
+		"b": strings.Replace(start, "/private/", "/other/", 1) + point,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".jsonl"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &sessionReader{dir: dir}
+	snap, err := s.snapshot(t.Context())
+	if err != nil || len(snap.Calls) != 2 || len(snap.Context) != 2 {
+		t.Fatalf("expected one call and observation per project: %+v, %v", snap, err)
+	}
+	a, b := snap.Calls[0], snap.Calls[1]
+	if a.ProjectID == b.ProjectID || a.SessionKey == b.SessionKey || a.CallKey == b.CallKey {
+		t.Fatal("stable keys collided across projects")
+	}
+	for _, point := range snap.Context {
+		if point.sessionKeys != a.sessionKeys && point.sessionKeys != b.sessionKeys {
+			t.Fatal("observation missing its session")
+		}
+	}
+}
+
+func TestProjectKeySeparators(t *testing.T) {
+	key := func(root string) sessionKeys { return keysForSession("codex", root, "same") }
+	for _, root := range []string{"/one/shop/", "/one/shop//", `\one\shop\\`} {
+		if key(root) != key("/one/shop") {
+			t.Errorf("different keys for %q", root)
+		}
+	}
+	if key("///") != key("/") || key("/") == key("") {
+		t.Fatal("root must remain distinct from an unspecified project")
+	}
+}
+
+func TestKeysIgnoreScanOrder(t *testing.T) {
+	read := func(name string) Call {
+		t.Helper()
+		dir := t.TempDir()
+		for file, data := range map[string]string{
+			name: start, "z": start, "m": strings.Replace(start, "test-1", "other", 1),
+		} {
+			if err := os.WriteFile(filepath.Join(dir, file+".jsonl"), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := (&sessionReader{dir: dir}).snapshot(t.Context())
+		if err != nil || len(snap.Calls) != 2 {
+			t.Fatalf("expected two distinct calls: %+v, %v", snap, err)
+		}
+		for _, c := range snap.Calls {
+			if c.Session == "test-1" {
+				return c
+			}
+		}
+		t.Fatal("missing test-1")
+		return Call{}
+	}
+	a, b := read("a"), read("n")
+	if a.ID == b.ID || a.sessionKeys != b.sessionKeys || a.CallKey != b.CallKey {
+		t.Fatal("only the numeric ID should change with scan order")
+	}
+}
+
+func TestMissingCallID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing.jsonl")
+	const output = `{"type":"response_item","payload":{"type":"function_call_output","output":"ignored"}}
+`
+	const patch = `{"type":"event_msg","payload":{"type":"patch_apply_end","success":true}}
+`
+	prefix := start + strings.Repeat(output, 1000)
+	if err := os.WriteFile(path, []byte(prefix+patch), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &sessionReader{dir: dir}
+	for range 2 {
+		snap, err := s.snapshot(t.Context())
+		if err != nil || snap.Skipped != 0 || len(snap.Calls) != 1 || !snap.Calls[0].Pending {
+			t.Fatalf("unpaired records changed the snapshot: %+v, %v", snap, err)
+		}
+		if r := s.files[path]; r.unpairedCount != 1001 || r.lastUnpairedOffset != int64(len(prefix)) {
+			t.Fatal("expected the count and last source offset to survive refresh")
+		}
 	}
 }
 

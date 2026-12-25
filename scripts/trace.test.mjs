@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  callKey,
+  projectKey,
   contextStats,
   sessionGroups,
   saved,
@@ -11,6 +13,27 @@ import {
   group,
   sessionKey,
 } from "../web/src/trace.ts";
+
+test("stable keys separate identical session names and join the correct usage", () => {
+  const base = { project: "shop", session: "same", agent: "codex", at: 1 };
+  const a = { ...base, projectId: "p1", sessionKey: "s1" };
+  const b = { ...base, projectId: "p2", sessionKey: "s2" };
+  const rows = sessionGroups([a, b], [{ ...b, at: 2, input: 7 }]);
+  assert.equal(rows.length, 2);
+  assert.equal(sessionKey(rows[0].head), "s2");
+  assert.deepEqual(rows[0].calls, [b]);
+  assert.equal(rows[1].points.length, 0);
+});
+
+test("legacy records keep project, session and numeric call identifiers", () => {
+  const c = { project: "shop", session: "same", agent: "codex", id: 12, at: 1 };
+  assert.equal(projectKey(c), "shop");
+  assert.equal(sessionKey(c), JSON.stringify(["shop", "same", "codex"]));
+  assert.equal(callKey(c), 12);
+  const rows = sessionGroups([c], [{ project: "shop", session: "same", at: 2, input: 0 }]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].points[0].input, 0);
+});
 
 test("charge follow-up reads to the same agent run only", () => {
   const run = { session: "a", agent: "codex", raw: 500, returned: 100 };
