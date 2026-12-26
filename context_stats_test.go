@@ -141,6 +141,86 @@ func TestSessionStatsInputMissingZeroAndCompaction(t *testing.T) {
 	}
 }
 
+func TestExampleLoginStatsJSONContract(t *testing.T) {
+	snap, points := demoPoints(t)
+	// Field names and nullability are the contract shared with web/src/stats.ts:
+	// cost has no pricing source yet, so it stays null rather than 0.
+	want := `{"calls":{"total":4,"success":3,"failed":1,"unknown":0,"pending":0},` +
+		`"duration":{"samples":2,"meanMs":60000},` +
+		`"input":{"peak":12500,"latest":3900,"compactions":1,"validPoints":7},` +
+		`"outputBytes":26,"cost":null}`
+	if got := mustJSON(t, summarizeSession(snap.Calls, points)); got != want {
+		t.Fatalf("stats JSON contract changed\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestSessionStatsPageMergeEdgeCases(t *testing.T) {
+	t.Run("later page without valid input keeps first peak and latest", func(t *testing.T) {
+		first := summarizeSession(nil, []observation{{Input: int64ptr(800)}, {Input: int64ptr(12500)}})
+		second := summarizeSession(nil, []observation{{Compacted: true}, {}, {Input: int64ptr(-1)}})
+		merged := mergeSessionStats(first, second)
+		if merged.Input.Peak == nil || *merged.Input.Peak != 12500 ||
+			merged.Input.Latest == nil || *merged.Input.Latest != 12500 ||
+			merged.Input.Compactions != 1 || merged.Input.ValidPoints != 2 {
+			t.Fatalf("unexpected merged input: %+v", merged.Input)
+		}
+	})
+
+	t.Run("measured zero on later page overrides first latest and peak of zero survives", func(t *testing.T) {
+		first := summarizeSession(nil, []observation{{Compacted: true}, {Input: int64ptr(-1)}})
+		second := summarizeSession(nil, []observation{{Input: int64ptr(0)}})
+		merged := mergeSessionStats(first, second)
+		if merged.Input.Peak == nil || *merged.Input.Peak != 0 ||
+			merged.Input.Latest == nil || *merged.Input.Latest != 0 ||
+			merged.Input.Compactions != 1 || merged.Input.ValidPoints != 1 {
+			t.Fatalf("unexpected merged input: %+v", merged.Input)
+		}
+		if !strings.Contains(mustJSON(t, merged), `"peak":0,"latest":0`) {
+			t.Fatalf("measured zero must not serialize as null: %s", mustJSON(t, merged))
+		}
+	})
+
+	t.Run("zero duration on one page survives missing and pending pages", func(t *testing.T) {
+		pages := [][]Call{
+			{{OK: intptr(1), Duration: int64ptr(0)}},
+			{{OK: intptr(1)}, {OK: intptr(0), Pending: true, Duration: int64ptr(900)}},
+			{{OK: intptr(1), Duration: int64ptr(-1)}},
+		}
+		merged := summarizeSession(pages[0], nil)
+		for _, page := range pages[1:] {
+			merged = mergeSessionStats(merged, summarizeSession(page, nil))
+		}
+		if merged.Calls != (callCounts{Total: 4, Success: 3, Pending: 1}) {
+			t.Fatalf("unexpected call counts: %+v", merged.Calls)
+		}
+		if merged.Duration.Samples != 1 || merged.Duration.MeanMs == nil || *merged.Duration.MeanMs != 0 {
+			t.Fatalf("expected only the measured zero sample, got %+v", merged.Duration)
+		}
+	})
+
+	t.Run("pages with no duration samples stay unknown", func(t *testing.T) {
+		first := summarizeSession([]Call{{OK: intptr(1)}, {Pending: true, Duration: int64ptr(50)}}, nil)
+		second := summarizeSession([]Call{{OK: intptr(1), Duration: int64ptr(-1)}}, nil)
+		merged := mergeSessionStats(first, second)
+		if merged.Duration.Samples != 0 || merged.Duration.MeanMs != nil {
+			t.Fatalf("no measured sample may produce a mean: %+v", merged.Duration)
+		}
+		if !strings.Contains(mustJSON(t, merged), `"duration":{"samples":0,"meanMs":null}`) {
+			t.Fatalf("unknown mean must stay null: %s", mustJSON(t, merged))
+		}
+	})
+
+	t.Run("empty page merge is neutral", func(t *testing.T) {
+		snap, points := demoPoints(t)
+		whole := summarizeSession(snap.Calls, points)
+		merged := mergeSessionStats(summarizeSession(nil, nil), whole)
+		merged = mergeSessionStats(merged, summarizeSession(nil, nil))
+		if !reflect.DeepEqual(merged, whole) {
+			t.Fatalf("empty pages changed stats\n got: %+v\nwant: %+v", merged, whole)
+		}
+	})
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	data, err := json.Marshal(v)

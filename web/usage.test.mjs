@@ -73,6 +73,39 @@ test("stats card renders fixed whole-session response with explicit units", () =
   assert.equal(fmtMs(249.6), "250 ms");
 });
 
+test("stats helpers keep measured zero separate from unknown", () => {
+  const unknown = Object.fromEntries(
+    statsCells({ calls: null, duration: null, input: { peak: null, latest: null, compactions: 0, validPoints: 0 }, outputBytes: null, cost: null }).map((c) => [c.label, c.value]),
+  );
+  assert.equal(unknown["输入峰值"], "未知");
+  assert.equal(unknown["最近输入"], "未知");
+  assert.equal(unknown["压缩次数"], "0 次");
+  assert.equal(unknown["调用状态"], "未知");
+  assert.equal(unknown["有效耗时样本"], "未知");
+  assert.equal(unknown["输出字节"], "未知");
+  assert.equal(unknown["费用"], "未知");
+
+  const emptyAverage = Object.fromEntries(
+    statsCells({
+      calls: { total: 1, success: 1, failed: 0, unknown: 0, pending: 0 },
+      duration: { samples: 0, meanMs: null },
+      input: { peak: 0, latest: 0, compactions: 0, validPoints: 1 },
+      outputBytes: 0,
+      cost: null,
+    }).map((c) => [c.label, c.value]),
+  );
+  assert.equal(emptyAverage["有效耗时样本"], "0 项");
+  assert.equal(emptyAverage["输入峰值"], "0 Token");
+  assert.equal(emptyAverage["输出字节"], "0 字节");
+
+  const fromMissing = statsFromPoints([{ source: "token_usage_record" }, { compacted: true }]);
+  assert.deepEqual(fromMissing.input, { peak: null, latest: null, compactions: 1, validPoints: 0 });
+  assert.equal(fmtMs(null), "未知");
+  assert.equal(fmtMs(0), "0 ms");
+  assert.equal(fmtMs(999.4), "999 ms");
+  assert.equal(fmtMs(1000), "1.00 s");
+});
+
 async function openSessions(t, files) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-usage-"));
   const logs = join(home, "sessions");
