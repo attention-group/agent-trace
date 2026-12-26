@@ -34,8 +34,8 @@ func TestExampleLoginSessionStats(t *testing.T) {
 	if stats.Input.ValidPoints != 7 || stats.Input.Compactions != 1 || stats.Input.Peak == nil || *stats.Input.Peak != 12500 || stats.Input.Latest == nil || *stats.Input.Latest != 3900 {
 		t.Fatalf("unexpected input summary: %+v", stats.Input)
 	}
-	if stats.OutputBytes != 26 {
-		t.Fatalf("expected 26 output bytes, got %d", stats.OutputBytes)
+	if stats.OutputBytes == nil || *stats.OutputBytes != 26 {
+		t.Fatalf("expected 26 output bytes, got %v", stats.OutputBytes)
 	}
 	if stats.Cost != nil {
 		t.Fatalf("cost must stay unknown, got %v", *stats.Cost)
@@ -87,11 +87,11 @@ func TestSessionStatsDurationExcludesPendingAndMissing(t *testing.T) {
 	if stats.Duration.Samples != 3 || stats.Duration.MeanMs == nil || *stats.Duration.MeanMs != 250 {
 		t.Fatalf("expected 3 samples (0, 250, 500 ms) averaging 250 ms, got %d %v", stats.Duration.Samples, stats.Duration.MeanMs)
 	}
-	if stats.OutputBytes != 3+7 {
-		t.Fatalf("unexpected output bytes: %d", stats.OutputBytes)
+	if stats.OutputBytes == nil || *stats.OutputBytes != 3+7 {
+		t.Fatalf("unexpected output bytes: %v", stats.OutputBytes)
 	}
 	// Explicit output bytes take precedence over the raw size.
-	if stats.OutputBytes == 3+99+7 {
+	if *stats.OutputBytes == 3+99+7 {
 		t.Fatal("raw bytes must not be added on top of recorded output bytes")
 	}
 }
@@ -217,6 +217,74 @@ func TestSessionStatsPageMergeEdgeCases(t *testing.T) {
 		merged = mergeSessionStats(merged, summarizeSession(nil, nil))
 		if !reflect.DeepEqual(merged, whole) {
 			t.Fatalf("empty pages changed stats\n got: %+v\nwant: %+v", merged, whole)
+		}
+	})
+}
+
+func TestSessionStatsOutputBytesMissingZeroAndContextRaw(t *testing.T) {
+	t.Run("calls without recorded output stay null", func(t *testing.T) {
+		for _, calls := range [][]Call{
+			nil,
+			{{Pending: true}},
+			{{OK: intptr(1)}, {OK: intptr(0), Raw: 0, Returned: 0}},
+		} {
+			stats := summarizeSession(calls, nil)
+			if stats.OutputBytes != nil {
+				t.Fatalf("missing output must stay unknown: %v", *stats.OutputBytes)
+			}
+			if payload := mustJSON(t, stats); !strings.Contains(payload, `"outputBytes":null`) {
+				t.Fatalf("missing output must serialize as null: %s", payload)
+			}
+		}
+	})
+
+	t.Run("null output event is missing and empty text is measured zero", func(t *testing.T) {
+		var missing, empty Call
+		missing.completeOutput([]byte(`null`))
+		empty.completeOutput([]byte(`""`))
+		if missing.Output != nil || empty.Output == nil || *empty.Output != 0 {
+			t.Fatalf("unexpected parsed outputs: %v %v", missing.Output, empty.Output)
+		}
+		if got := summarizeSession([]Call{missing}, nil); got.OutputBytes != nil {
+			t.Fatalf("null output must stay unknown: %d", *got.OutputBytes)
+		}
+		got := summarizeSession([]Call{empty}, nil)
+		if got.OutputBytes == nil || *got.OutputBytes != 0 {
+			t.Fatalf("empty text must be measured zero: %v", got.OutputBytes)
+		}
+		if payload := mustJSON(t, got); !strings.Contains(payload, `"outputBytes":0`) {
+			t.Fatalf("measured zero must serialize as 0: %s", payload)
+		}
+	})
+
+	t.Run("context mode raw bytes remain valid samples", func(t *testing.T) {
+		stats := summarizeSession([]Call{{Raw: 221, Returned: 221}, {Raw: 0, Returned: 2419}}, nil)
+		if stats.OutputBytes == nil || *stats.OutputBytes != 221 {
+			t.Fatalf("context mode raw bytes must be summed: %v", stats.OutputBytes)
+		}
+		zero := summarizeSession([]Call{{Raw: 0, Returned: 2419}}, nil)
+		if zero.OutputBytes == nil || *zero.OutputBytes != 0 {
+			t.Fatalf("context mode measured zero raw must stay 0: %v", zero.OutputBytes)
+		}
+	})
+
+	t.Run("missing and measured pages merge in either order", func(t *testing.T) {
+		missing := summarizeSession([]Call{{Pending: true}}, nil)
+		measured := summarizeSession([]Call{{Output: int64ptr(0)}, {Output: int64ptr(26)}}, nil)
+		for _, merged := range []sessionStats{
+			mergeSessionStats(missing, measured),
+			mergeSessionStats(measured, missing),
+		} {
+			if merged.OutputBytes == nil || *merged.OutputBytes != 26 {
+				t.Fatalf("merged output bytes must keep measured total: %v", merged.OutputBytes)
+			}
+		}
+		allMissing := mergeSessionStats(missing, summarizeSession([]Call{{OK: intptr(1)}}, nil))
+		if allMissing.OutputBytes != nil {
+			t.Fatalf("missing pages must stay unknown: %v", *allMissing.OutputBytes)
+		}
+		if payload := mustJSON(t, allMissing); !strings.Contains(payload, `"outputBytes":null`) {
+			t.Fatalf("merged missing output must serialize as null: %s", payload)
 		}
 	})
 }

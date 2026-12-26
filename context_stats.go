@@ -31,20 +31,42 @@ type inputSummary struct {
 }
 
 type sessionStats struct {
-	Calls       callCounts      `json:"calls"`
-	Duration    durationSummary `json:"duration"`
-	Input       inputSummary    `json:"input"`
-	OutputBytes int64           `json:"outputBytes"`
+	Calls    callCounts      `json:"calls"`
+	Duration durationSummary `json:"duration"`
+	Input    inputSummary    `json:"input"`
+	// OutputBytes stays nil when no call recorded an output size; a measured
+	// zero stays 0.
+	OutputBytes *int64 `json:"outputBytes"`
 	// Cost stays nil: the local log has no pricing fields, so the card shows
 	// unknown instead of treating tokens as money.
 	Cost *float64 `json:"cost"`
 }
 
-func callBytes(c Call) int64 {
+// callBytes returns a call's recorded output size, or nil when none exists.
+// Codex calls only carry Output (set from the logged text); Context Mode rows
+// carry Raw and Returned from the journal. A zero Raw alone can be a Codex
+// default, so only count Raw when the row also has a recorded size.
+func callBytes(c Call) *int64 {
 	if c.Output != nil {
-		return *c.Output
+		v := *c.Output
+		return &v
 	}
-	return c.Raw
+	if c.Raw > 0 || c.Returned > 0 {
+		v := c.Raw
+		return &v
+	}
+	return nil
+}
+
+func addBytes(a, b *int64) *int64 {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	v := *a + *b
+	return &v
 }
 
 // summarizeSession aggregates calls and usage observations from the start of a
@@ -63,7 +85,7 @@ func summarizeSession(calls []Call, points []observation) sessionStats {
 		default:
 			s.Calls.Unknown++
 		}
-		s.OutputBytes += callBytes(c)
+		s.OutputBytes = addBytes(s.OutputBytes, callBytes(c))
 		if !c.Pending && c.Duration != nil && *c.Duration >= 0 {
 			s.Duration.Samples++
 			s.Duration.totalMs += *c.Duration
@@ -103,7 +125,7 @@ func mergeSessionStats(first, second sessionStats) sessionStats {
 			Unknown: first.Calls.Unknown + second.Calls.Unknown,
 			Pending: first.Calls.Pending + second.Calls.Pending,
 		},
-		OutputBytes: first.OutputBytes + second.OutputBytes,
+		OutputBytes: addBytes(first.OutputBytes, second.OutputBytes),
 		Input: inputSummary{
 			Peak:        maxInput(first.Input.Peak, second.Input.Peak),
 			Latest:      second.Input.Latest,
