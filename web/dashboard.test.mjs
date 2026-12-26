@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, appendFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -118,6 +118,8 @@ test(
     await p.locator("tbody tr").click();
     assert.match(await p.locator("dialog").innerText(), /1.00 s/);
     assert.doesNotMatch(await p.locator("body").innerText(), /private/);
+    assert.deepEqual(await readdir(join(logs, "..")), ["sessions"]);
+    assert.deepEqual(await readdir(logs), ["rollout-fixture.jsonl"]);
     assert.deepEqual(errors, []);
   },
 );

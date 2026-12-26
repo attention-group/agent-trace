@@ -60,13 +60,15 @@ func initIndex(path string) error {
 		return err
 	}
 	if app == 0x41545243 && version == 1 {
-		var tables int
-		if err := tx.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE type = 'table'
-			AND name IN ('projects','sessions','events','tool_calls','token_usage','import_cursors')`).Scan(&tables); err != nil {
-			return err
-		}
-		if tables != 6 {
-			return errors.New("incomplete index")
+		// Only accept the definitions written by this version, including constraints.
+		for _, ddl := range indexTables {
+			var found bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql = ?)`, ddl).Scan(&found); err != nil {
+				return err
+			}
+			if !found {
+				return errors.New("incomplete or incompatible index")
+			}
 		}
 		return tx.Commit()
 	}
@@ -79,20 +81,20 @@ func initIndex(path string) error {
 	return tx.Commit()
 }
 
-const indexSchema = `
-CREATE TABLE projects (
+var indexTables = []string{
+	`CREATE TABLE projects (
   project_id TEXT PRIMARY KEY,
   name TEXT NOT NULL
-) STRICT;
-CREATE TABLE sessions (
+) STRICT`,
+	`CREATE TABLE sessions (
   session_key TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects,
   agent TEXT NOT NULL,
   session_id TEXT NOT NULL,
   last_activity_ms INTEGER NOT NULL,
   UNIQUE (project_id, agent, session_id)
-) STRICT;
-CREATE TABLE events (
+) STRICT`,
+	`CREATE TABLE events (
   seq INTEGER PRIMARY KEY,
   session_key TEXT REFERENCES sessions,
   source_id TEXT NOT NULL,
@@ -101,8 +103,8 @@ CREATE TABLE events (
   kind TEXT NOT NULL,
   at_ms INTEGER,
   UNIQUE (source_id, generation, byte_offset)
-) STRICT;
-CREATE TABLE tool_calls (
+) STRICT`,
+	`CREATE TABLE tool_calls (
   call_key TEXT PRIMARY KEY,
   session_key TEXT NOT NULL REFERENCES sessions,
   call_id TEXT NOT NULL CHECK (call_id <> ''),
@@ -113,8 +115,8 @@ CREATE TABLE tool_calls (
   duration_ms INTEGER CHECK (duration_ms >= 0),
   output_bytes INTEGER CHECK (output_bytes >= 0),
   UNIQUE (session_key, call_id)
-) STRICT;
-CREATE TABLE token_usage (
+) STRICT`,
+	`CREATE TABLE token_usage (
   event_seq INTEGER PRIMARY KEY REFERENCES events,
   source TEXT NOT NULL,
   input_tokens INTEGER CHECK (input_tokens >= 0),
@@ -122,12 +124,15 @@ CREATE TABLE token_usage (
   output_tokens INTEGER,
   window_tokens INTEGER,
   compacted INTEGER NOT NULL CHECK (compacted IN (0, 1))
-) STRICT;
-CREATE TABLE import_cursors (
+) STRICT`,
+	`CREATE TABLE import_cursors (
   source_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL CHECK (generation >= 0),
   byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0)
-) STRICT;
+) STRICT`,
+}
+
+var indexSchema = strings.Join(indexTables, ";\n") + `;
 PRAGMA application_id = 0x41545243;
 PRAGMA user_version = 1;
 `

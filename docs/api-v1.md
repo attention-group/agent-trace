@@ -27,7 +27,9 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 | 表结构已就绪 | true | true | false |
 | 初始化失败 | true | false | true |
 
-仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或当前版本的 Agent Trace 索引。就绪仅表示建表成功，本阶段仍沿用 `/api/calls`。分析组件可通过 `web/src/IndexStatus.tsx` 导出的 `TraceContext` 获取 `indexReady` 和当前会话的 `sessionKey`。
+仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或当前版本的 Agent Trace 索引。重开时会核对应用标识、版本号和六张表在 `sqlite_schema` 中的建表语句。若语句文本与本版本不一致（包括手工调整格式），初始化失败并保留原库。
+
+就绪仅表示表结构已建立或通过校验，本阶段仍沿用 `/api/calls`。分析组件可通过 `web/src/IndexStatus.tsx` 导出的 `TraceContext` 获取 `indexReady` 和当前会话的 `sessionKey`。
 
 ## 后续索引模式约定
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,9 +44,17 @@ func TestIndexReopen(t *testing.T) {
 
 func TestIndexRejectsOtherDatabases(t *testing.T) {
 	for _, setup := range []string{
-		"PRAGMA application_id = 0x41545243; PRAGMA user_version = 99",
+		indexSchema + "PRAGMA user_version = 99",
 		"PRAGMA application_id = 0x41545243; PRAGMA user_version = 1",
 		"CREATE TABLE events (seq INTEGER)",
+		`PRAGMA application_id = 0x41545243; PRAGMA user_version = 1;
+		CREATE TABLE projects (wrong TEXT);
+		CREATE TABLE sessions (wrong TEXT);
+		CREATE TABLE events (wrong TEXT);
+		CREATE TABLE tool_calls (wrong TEXT);
+		CREATE TABLE token_usage (wrong TEXT);
+		CREATE TABLE import_cursors (wrong TEXT);`,
+		strings.Replace(indexSchema, " CHECK (byte_offset >= 0)", "", 1),
 	} {
 		path := filepath.Join(t.TempDir(), "existing.db")
 		db, err := sql.Open("sqlite", path)
