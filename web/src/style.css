@@ -252,6 +252,23 @@ header > .flex {
     transform: rotate(360deg);
   }
 }
+.index-status {
+  font-size: 12px;
+  color: var(--muted);
+}
+.index-status.ready {
+  color: #087d68;
+}
+.index-status.failed,
+.index-status.unavailable {
+  color: #984420;
+  background: #fff4e7;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+.index-status span:first-of-type {
+  flex-shrink: 0;
+}
 .content {
   max-width: 1540px;
   margin: auto;

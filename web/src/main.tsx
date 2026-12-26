@@ -42,6 +42,7 @@ import {
   type Snapshot,
 } from "./trace";
 import { Charts, Metrics } from "./Charts";
+import { IndexStatus, TraceContext, useIndexStatus } from "./IndexStatus";
 import "./style.css";
 
 import { Files, FileReview, UsageReview } from "./SessionReview";
@@ -231,6 +232,7 @@ function Timeline({
 }
 
 function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; busy: boolean }) {
+  const index = useIndexStatus();
   const [page, setPage] = useState(0);
   const [project, setProject] = useState("");
   const [session, setSession] = useState("");
@@ -356,6 +358,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
           </div>
         </header>
         <div className="content">
+          <IndexStatus state={index} />
           <div className="between heading">
             <h1>
               {(selected || tool) && (
@@ -509,7 +512,9 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               )}
               {local && selected && (
                 <div className="review" key={session}>
-                  <UsageReview points={selected.points} />
+                  <TraceContext.Provider value={{ indexReady: index === "ready", sessionKey: session }}>
+                    <UsageReview points={selected.points} />
+                  </TraceContext.Provider>
                   <FileReview calls={selected.calls} />
                 </div>
               )}

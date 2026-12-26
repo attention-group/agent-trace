@@ -21,6 +21,7 @@ import (
 // Requests share a cursor, but their responses never reference mutable calls.
 type sessionReader struct {
 	dir    string
+	index  *indexInit
 	mu     sync.Mutex
 	files  map[string]*rollout
 	nextID int64

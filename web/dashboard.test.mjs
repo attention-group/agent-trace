@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, mkdir, writeFile, appendFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, appendFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -13,6 +13,7 @@ async function openDashboard(t, args) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-test-"));
   const logs = join(home, "sessions");
   await mkdir(logs);
+  if (typeof args === "function") args = args(home, logs);
   const url = "http://127.0.0.1:19527/";
   const server = spawn("./bin/agent-trace", [...args, "-port", "19527"], {
     stdio: "inherit",
@@ -100,6 +101,7 @@ test(
     );
     await p.goto(url);
     await p.getByText("Codex 只读").waitFor();
+    await p.getByText("索引未启用").waitFor();
     await p.getByText("未完成", { exact: true }).filter({ visible: true }).first().waitFor();
     assert.equal(await p.getByText("输出节省率").count(), 0);
     await appendFile(
@@ -116,6 +118,45 @@ test(
     await p.locator("tbody tr").click();
     assert.match(await p.locator("dialog").innerText(), /1.00 s/);
     assert.doesNotMatch(await p.locator("body").innerText(), /private/);
+    assert.deepEqual(await readdir(join(logs, "..")), ["sessions"]);
+    assert.deepEqual(await readdir(logs), ["rollout-fixture.jsonl"]);
+    assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "index initialization keeps the session view available until ready",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, errors, url } = await openDashboard(t, (home, logs) => [
+      "-sessions", logs, "-index", join(home, "index.db"),
+    ]);
+    await p.route("**/api/index/status", (route) =>
+      route.fulfill({ json: { enabled: true, ready: false, failed: false } }),
+    );
+    await p.goto(url);
+    await p.getByText("索引初始化中").waitFor();
+    await p.getByText("当前项目没有工具调用。", { exact: false }).waitFor();
+    await p.unroute("**/api/index/status");
+    await p.getByText("索引已就绪").waitFor();
+    assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "failed index hides its path and keeps the original timeline",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, errors, url, logs } = await openDashboard(t, (home, logs) => [
+      "-sessions", logs, "-index", join(home, "private-missing-dir", "index.db"),
+    ]);
+    await copyFile("demo/codex/rollout-example.jsonl", join(logs, "fixture.jsonl"));
+    await p.goto(url);
+    await p.getByText("索引初始化失败", { exact: false }).waitFor();
+    assert.doesNotMatch(await p.locator("body").innerText(), /private-missing-dir|index\.db/);
+    await p.getByRole("navigation").getByText("会话记录").click();
+    await p.getByRole("table").getByText("example-login").click();
+    await p.getByText("会话时间线").waitFor();
     assert.deepEqual(errors, []);
   },
 );

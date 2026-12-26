@@ -16,6 +16,21 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 
 `main.go` 统一挂载 `registerTraceRoutes` 和 `registerAnalysisRoutes`，后者预留给 B。`web/src/main.tsx` 的 Board 用 `openSession(sessionKey)` 打开会话，用 `inspect(callKey)` 查看调用。A 维护 Timeline 和 FileReview，B 在 UsageReview 中展示该会话的 points。合成样例 `demo/codex` 的 example-login 应有 4 次调用、7 个有效输入点、1 次压缩。
 
+## D02 索引状态
+
+`GET /api/index/status` 在所有模式下可用。响应仅包含三个布尔字段，不返回路径或底层错误。
+
+| 状态 | enabled | ready | failed |
+| --- | --- | --- | --- |
+| 未启用 | false | false | false |
+| 初始化中 | true | false | false |
+| 表结构已就绪 | true | true | false |
+| 初始化失败 | true | false | true |
+
+仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或当前版本的 Agent Trace 索引。重开时会核对应用标识、版本号和六张表在 `sqlite_schema` 中的建表语句。若语句文本与本版本不一致（包括手工调整格式），初始化失败并保留原库。
+
+就绪仅表示表结构已建立或通过校验，本阶段仍沿用 `/api/calls`。分析组件可通过 `web/src/IndexStatus.tsx` 导出的 `TraceContext` 获取 `indexReady` 和当前会话的 `sessionKey`。
+
 ## 后续索引模式约定
 
 以下接口尚未启用。旧模式查询新会话列表返回 404，服务故障返回 5xx。时间采用 Unix 毫秒，范围为左闭右开，页面按本地时间显示。状态区分成功、失败、未知、未完成。缺失量为 null，实测零保留 0。
