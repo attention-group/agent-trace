@@ -26,8 +26,31 @@
   color: #64748b;
   margin: 18px 0 15px;
 }
-.usage-grid > div {
+.usage-grid > div,
+.usage-grid > button {
   min-width: 0;
+}
+.usage-grid > button.trend-locate {
+  text-align: left;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.usage-grid > button.trend-locate small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #64748b;
+}
+.usage-grid > button.trend-locate:not(:disabled):hover strong,
+.usage-grid > button.trend-locate.active strong {
+  color: var(--teal);
+}
+.usage-grid > button.trend-locate.active {
+  outline: 1px solid rgba(9, 140, 121, 0.4);
+  outline-offset: 4px;
+}
+.usage-grid > button.trend-locate:disabled {
+  cursor: default;
 }
 .usage-grid strong {
   display: block;
@@ -88,6 +111,38 @@
   margin-top: 12px;
   color: #28405b;
   line-height: 1.7;
+}
+.usage-note.located {
+  background: #fff7ed;
+  border-left: 3px solid #d97706;
+  padding: 6px 10px;
+  border-radius: 4px;
+}
+.located-tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 600;
+}
+.usage-chart button.located {
+  outline: 2px solid #d97706;
+  outline-offset: 1px;
+}
+.usage-chart button.compact.located {
+  max-width: 9px;
+}
+.review tbody tr.clickable {
+  cursor: pointer;
+}
+.review tbody tr.located td {
+  background: #fff7ed;
+}
+.review tbody tr.located td:first-child {
+  box-shadow: inset 3px 0 0 #d97706;
 }
 .review summary {
   font-weight: 550;

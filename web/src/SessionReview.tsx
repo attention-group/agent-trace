@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
-import { type FileEdit, type Call, type Observation, contextStats, time, date } from "./trace";
-import { fmtSource, fmtSources, usageSources, validPoints } from "./usage";
+import { type FileEdit, type Call, type Observation, time, date } from "./trace";
+import { fmtSource, fmtSources, usageSources } from "./usage";
 import { SessionStatsCards } from "./SessionStats";
 import { statsFromPoints } from "./stats";
+import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta, type TrendLocation } from "./trend";
 import "./review.css";
 
 const fmt = (n?: number) => (n == null ? "—" : n.toLocaleString("en-US"));
-const signed = (n?: number) => (n == null ? "—" : (n > 0 ? "+" : "") + fmt(n));
+const signed = (n?: number) => (n == null ? "—" : signedDelta(n));
+const deltaText = (n?: number) => (n == null ? "未知" : signedDelta(n));
 const actions = { add: "新增", update: "修改", delete: "删除", move: "移动" };
 
 function Change({ c, file, index }: { c: Call; file: FileEdit; index: number }) {
@@ -107,11 +109,37 @@ export function Files({ calls }: { calls: Call[] }) {
 }
 
 export function UsageReview({ points }: { points: Observation[] }) {
-  const { rows, latest, peak, compactions, largest } = contextStats(points);
+  const trend = analyzeContextTrend(points);
+  const { peak, largestIncrease, compactions, validPoints } = trend.metrics;
+  const rows = points.map((p, i) => ({ ...p, delta: trend.steps[i]?.delta }));
+  const latest = [...rows].reverse().find((p) => !p.compacted && p.input != null);
   const [hover, setHover] = useState<number>();
-  const valid = validPoints(points);
+  const [located, setLocated] = useState<TrendLocation>();
+  // Switching sessions remounts this component through key={session}; the
+  // explicit reset also covers callers that reuse the view for another scope.
+  const scope = points.length
+    ? [points[0].sessionKey, points[0].projectId, points[0].session, points[0].project].join("|")
+    : "";
+  useEffect(() => {
+    setLocated(undefined);
+    setHover(undefined);
+  }, [scope]);
   const sources = usageSources(points);
-  const active = hover == null ? latest : rows[hover];
+  const locatedIndex = located
+    ? rows.findIndex((_, i) => sameLocation(trend.steps[i], located))
+    : -1;
+  const active = hover != null ? rows[hover] : locatedIndex >= 0 ? rows[locatedIndex] : latest;
+  const activeCompaction = active
+    ? trend.compactions.find((c) => sameLocation(c, active))
+    : undefined;
+  const toggle = (loc?: TrendLocation) => {
+    if (!loc) return;
+    setLocated((current) => (sameLocation(current, loc) ? undefined : loc));
+  };
+  const growthLoc = trend.largestIncreaseAt;
+  const compactLoc = trend.compactions[0];
+  const growthActive = !!located && sameLocation(located, growthLoc);
+  const compactActive = !!located && sameLocation(located, compactLoc);
   return (
     <>
       <section className="review-box">
@@ -129,14 +157,31 @@ export function UsageReview({ points }: { points: Observation[] }) {
           <div>
             输入峰值<strong>{peak == null ? "未知" : fmt(peak)}</strong>
           </div>
-          <div>
-            最大单次增长<strong>{largest == null ? "未知" : signed(largest)}</strong>
-          </div>
-          <div>
+          <button
+            type="button"
+            className={"trend-locate" + (growthActive ? " active" : "")}
+            disabled={!growthLoc}
+            aria-label="定位最大单次增长"
+            aria-pressed={growthActive}
+            onClick={() => toggle(growthLoc)}
+          >
+            最大单次增长
+            <strong>{largestIncrease == null ? "未知" : signed(largestIncrease)}</strong>
+            {growthLoc && <small>第 {growthLoc.turn || "—"} 轮</small>}
+          </button>
+          <button
+            type="button"
+            className={"trend-locate" + (compactActive ? " active" : "")}
+            disabled={!compactLoc}
+            aria-label="定位压缩节点"
+            aria-pressed={compactActive}
+            onClick={() => toggle(compactLoc)}
+          >
             压缩节点<strong>{compactions}</strong>
-          </div>
+            {compactLoc && <small>第 {compactLoc.turn || "—"} 轮</small>}
+          </button>
           <div>
-            有效点数<strong>{valid}</strong>
+            有效点数<strong>{validPoints}</strong>
           </div>
           <div className="usage-source">
             用量来源<strong>{fmtSources(sources)}</strong>
@@ -146,31 +191,59 @@ export function UsageReview({ points }: { points: Observation[] }) {
         {latest && (
           <>
             <div className="usage-chart" onPointerLeave={() => setHover(undefined)}>
-              {rows.map((p, i) => (
-                <button
-                  key={i}
-                  onPointerEnter={() => setHover(i)}
-                  onFocus={() => setHover(i)}
-                  onBlur={() => setHover(undefined)}
-                  onClick={() => setHover(i)}
-                  className={p.compacted ? "compact" : hover === i ? "focused" : ""}
-                  aria-label={p.compacted ? "上下文压缩" : time(p.at) + " 输入 " + fmt(p.input)}
-                  style={{
-                    height: p.compacted
-                      ? "100%"
-                      : Math.max(3, (100 * (p.input ?? 0)) / (peak || 1)) + "%",
-                  }}
-                />
-              ))}
+              {rows.map((p, i) => {
+                const step = trend.steps[i];
+                const isLocated = locatedIndex === i;
+                const classes = [
+                  p.compacted ? "compact" : hover === i ? "focused" : "",
+                  isLocated ? "located" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                return (
+                  <button
+                    key={i}
+                    onPointerEnter={() => setHover(i)}
+                    onFocus={() => setHover(i)}
+                    onBlur={() => setHover(undefined)}
+                    onClick={() => toggle(step)}
+                    className={classes}
+                    aria-pressed={isLocated}
+                    aria-label={
+                      p.compacted
+                        ? "上下文压缩 · 第 " + (p.turn || "—") + " 轮"
+                        : time(p.at) +
+                          " 输入 " +
+                          fmt(p.input) +
+                          " 变化 " +
+                          deltaText(step?.delta)
+                    }
+                    style={{
+                      height: p.compacted
+                        ? "100%"
+                        : Math.max(3, (100 * (p.input ?? 0)) / (peak || 1)) + "%",
+                    }}
+                  />
+                );
+              })}
             </div>
             {active && (
-              <div className="usage-note">
+              <div className={"usage-note" + (locatedIndex >= 0 ? " located" : "")}>
+                {locatedIndex >= 0 && (
+                  <span className="located-tag">已定位 · 第 {active.turn || "—"} 轮</span>
+                )}
                 {time(active.at)}　
                 {active.compacted ? (
-                  "压缩事件"
+                  <>
+                    压缩事件
+                    {activeCompaction
+                      ? "　" + compactionDiff(activeCompaction)
+                      : "　压缩前后观测差未知"}
+                    {"　仅表示压缩前后观测输入差，不代表费用节省"}
+                  </>
                 ) : (
                   <>
-                    输入 {fmt(active.input)}　变化 {signed(active.delta)}　缓存 {fmt(active.cached)}
+                    输入 {fmt(active.input)}　变化 {deltaText(active.delta)}　缓存 {fmt(active.cached)}
                     　输出 {fmt(active.output)}
                     {active.window && active.input != null
                       ? "　输入占窗口 " + ((100 * active.input) / active.window).toFixed(1) + "%"
@@ -181,7 +254,8 @@ export function UsageReview({ points }: { points: Observation[] }) {
               </div>
             )}
             <p>
-              绿色柱表示单次请求的输入量，橙线标记压缩。相邻输入差值仅反映变化，不能直接归因于某个工具或压缩操作。
+              绿色柱表示单次请求的输入量，橙线标记压缩。点击最大增长或压缩节点可定位对应轮次。相邻输入差与压缩前后观测差仅反映
+              Token 观测变化，不代表节省费用，也不能直接归因于某个工具或压缩操作。
             </p>
           </>
         )}
@@ -201,28 +275,42 @@ export function UsageReview({ points }: { points: Observation[] }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((p, i) => (
-                    <tr key={i}>
-                      <td>
-                        {date(p.at).slice(5)} {time(p.at)}
-                      </td>
-                      <td>{p.turn || "—"}</td>
-                      {p.compacted ? (
-                        <td colSpan={6} className="marker">
-                          上下文压缩
+                  {rows.map((p, i) => {
+                    const step = trend.steps[i];
+                    const compaction = p.compacted
+                      ? trend.compactions.find((c) => sameLocation(c, step))
+                      : undefined;
+                    const isLocated = locatedIndex === i;
+                    return (
+                      <tr
+                        key={i}
+                        className={"clickable" + (isLocated ? " located" : "")}
+                        onClick={() => toggle(step)}
+                      >
+                        <td>
+                          {date(p.at).slice(5)} {time(p.at)}
                         </td>
-                      ) : (
-                        <>
-                          <td>{fmt(p.input)}</td>
-                          <td>{signed(p.delta)}</td>
-                          <td>{fmt(p.cached)}</td>
-                          <td>{fmt(p.output)}</td>
-                          <td>{fmt(p.window)}</td>
-                          <td>{fmtSource(p)}</td>
-                        </>
-                      )}
-                    </tr>
-                  ))}
+                        <td>{p.turn || "—"}</td>
+                        {p.compacted ? (
+                          <td colSpan={6} className="marker">
+                            上下文压缩
+                            {compaction
+                              ? " · " + compactionDiff(compaction) + "（不代表节省费用）"
+                              : " · 压缩前后观测差未知"}
+                          </td>
+                        ) : (
+                          <>
+                            <td>{fmt(p.input)}</td>
+                            <td>{deltaText(step?.delta)}</td>
+                            <td>{fmt(p.cached)}</td>
+                            <td>{fmt(p.output)}</td>
+                            <td>{fmt(p.window)}</td>
+                            <td>{fmtSource(p)}</td>
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
