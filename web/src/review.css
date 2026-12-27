@@ -40,6 +40,24 @@
   line-height: 1.9;
   overflow-wrap: anywhere;
 }
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px 16px;
+  font-size: 12px;
+  color: #64748b;
+  margin: 16px 0 0;
+}
+.stats-grid > div {
+  min-width: 0;
+}
+.stats-grid strong {
+  display: block;
+  font-size: 15px;
+  color: #1c2e44;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
 .usage-chart {
   height: 100px;
   display: flex;
@@ -159,7 +177,8 @@ dialog .files {
   overflow-wrap: anywhere;
 }
 @media (max-width: 650px) {
-  .usage-grid {
+  .usage-grid,
+  .stats-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .review-box {

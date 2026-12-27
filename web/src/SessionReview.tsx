@@ -2,6 +2,8 @@ import { useState } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, contextStats, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources, validPoints } from "./usage";
+import { SessionStatsCards } from "./SessionStats";
+import { statsFromPoints } from "./stats";
 import "./review.css";
 
 const fmt = (n?: number) => (n == null ? "—" : n.toLocaleString("en-US"));
@@ -111,6 +113,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
   const sources = usageSources(points);
   const active = hover == null ? latest : rows[hover];
   return (
+    <>
       <section className="review-box">
         <div className="between">
           <h2 className="flex">
@@ -226,6 +229,8 @@ export function UsageReview({ points }: { points: Observation[] }) {
           </details>
         )}
       </section>
+      <SessionStatsCards stats={statsFromPoints(points)} />
+    </>
   );
 }
 

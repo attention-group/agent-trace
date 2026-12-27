@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { isValidPoint, validPoints, usageSources, fmtSources, fmtSource } from "./src/usage.ts";
+import { inputSummary, statsCells, statsFromPoints, fmtMs } from "./src/stats.ts";
 
 test("usage helpers count measured input, keep zero values and label missing unknown", () => {
   const points = [
@@ -24,6 +25,85 @@ test("usage helpers count measured input, keep zero values and label missing unk
   assert.equal(fmtSource(points[4]), "token_usage_record");
   assert.equal(fmtSource({}), "未知");
   assert.equal(fmtSource({ input: 120, source: "token_count+token_usage_record" }), "token_count + token_usage_record");
+});
+
+test("stats card renders fixed whole-session response with explicit units", () => {
+  const fixed = {
+    calls: { total: 4, success: 3, failed: 1, unknown: 0, pending: 0 },
+    duration: { samples: 2, meanMs: 60000 },
+    input: { peak: 12500, latest: 3900, compactions: 1, validPoints: 7 },
+    outputBytes: 26,
+    cost: null,
+  };
+  const cells = Object.fromEntries(statsCells(fixed).map((c) => [c.label, c.value]));
+  assert.equal(cells["输入峰值"], "12,500 Token");
+  assert.equal(cells["最近输入"], "3,900 Token");
+  assert.equal(cells["压缩次数"], "1 次");
+  assert.equal(cells["有效点数"], "7");
+  assert.equal(cells["调用状态"], "成功 3 · 失败 1 · 未知 0 · 未完成 0");
+  assert.equal(cells["有效耗时样本"], "2 项 · 平均 60.00 s");
+  assert.equal(cells["输出字节"], "26 字节");
+  assert.equal(cells["费用"], "未知");
+
+  const zero = {
+    duration: { samples: 1, meanMs: 0 },
+    input: { peak: 0, latest: 0, compactions: 0, validPoints: 1 },
+    outputBytes: 0,
+    cost: 0,
+  };
+  const measured = Object.fromEntries(statsCells(zero).map((c) => [c.label, c.value]));
+  assert.equal(measured["输入峰值"], "0 Token");
+  assert.equal(measured["有效耗时样本"], "1 项 · 平均 0 ms");
+  assert.equal(measured["输出字节"], "0 字节");
+  assert.equal(measured["费用"], "¥0.00");
+  assert.equal(measured["调用状态"], "未知");
+
+  const live = statsFromPoints([
+    { input: 120, source: "token_count" },
+    { compacted: true, source: "compaction" },
+    { input: 0, source: "token_count" },
+    {},
+  ]);
+  assert.deepEqual(live.input, { peak: 120, latest: 0, compactions: 1, validPoints: 2 });
+  const derived = Object.fromEntries(statsCells(live).map((c) => [c.label, c.value]));
+  assert.equal(derived["调用状态"], "未知");
+  assert.equal(derived["输出字节"], "未知");
+  assert.equal(derived["费用"], "未知");
+  assert.equal(inputSummary([]).peak, null);
+  assert.equal(fmtMs(249.6), "250 ms");
+});
+
+test("stats helpers keep measured zero separate from unknown", () => {
+  const unknown = Object.fromEntries(
+    statsCells({ calls: null, duration: null, input: { peak: null, latest: null, compactions: 0, validPoints: 0 }, outputBytes: null, cost: null }).map((c) => [c.label, c.value]),
+  );
+  assert.equal(unknown["输入峰值"], "未知");
+  assert.equal(unknown["最近输入"], "未知");
+  assert.equal(unknown["压缩次数"], "0 次");
+  assert.equal(unknown["调用状态"], "未知");
+  assert.equal(unknown["有效耗时样本"], "未知");
+  assert.equal(unknown["输出字节"], "未知");
+  assert.equal(unknown["费用"], "未知");
+
+  const emptyAverage = Object.fromEntries(
+    statsCells({
+      calls: { total: 1, success: 1, failed: 0, unknown: 0, pending: 0 },
+      duration: { samples: 0, meanMs: null },
+      input: { peak: 0, latest: 0, compactions: 0, validPoints: 1 },
+      outputBytes: 0,
+      cost: null,
+    }).map((c) => [c.label, c.value]),
+  );
+  assert.equal(emptyAverage["有效耗时样本"], "0 项");
+  assert.equal(emptyAverage["输入峰值"], "0 Token");
+  assert.equal(emptyAverage["输出字节"], "0 字节");
+
+  const fromMissing = statsFromPoints([{ source: "token_usage_record" }, { compacted: true }]);
+  assert.deepEqual(fromMissing.input, { peak: null, latest: null, compactions: 1, validPoints: 0 });
+  assert.equal(fmtMs(null), "未知");
+  assert.equal(fmtMs(0), "0 ms");
+  assert.equal(fmtMs(999.4), "999 ms");
+  assert.equal(fmtMs(1000), "1.00 s");
 });
 
 async function openSessions(t, files) {
@@ -90,6 +170,13 @@ test("usage view: example-login shows 7 valid points and 1 compaction", { timeou
   await p.getByText("查看逐次记录", { exact: false }).click();
   assert.equal(await p.locator(".review table tbody tr").count(), 8);
   assert.equal(await p.locator(".review table tbody td.marker").count(), 1);
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /输入峰值\s*12,500 Token/);
+  assert.match(stats, /最近输入\s*3,900 Token/);
+  assert.match(stats, /压缩次数\s*1 次/);
+  assert.match(stats, /有效点数\s*7/);
+  assert.match(stats, /输出字节\s*未知/);
+  assert.match(stats, /费用\s*未知/);
   assert.deepEqual(errors, []);
 });
 
@@ -116,5 +203,9 @@ test("usage view: mirror, missing input, zero input and compaction stay separate
   await p.getByText("查看逐次记录", { exact: false }).click();
   assert.equal(await p.locator(".review table tbody tr").count(), 3);
   assert.equal(await p.locator(".review table tbody td.marker").count(), 1);
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /输入峰值\s*120 Token/);
+  assert.match(stats, /最近输入\s*0 Token/);
+  assert.match(stats, /有效点数\s*2/);
   assert.deepEqual(errors, []);
 });
