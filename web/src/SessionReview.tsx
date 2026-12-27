@@ -112,7 +112,11 @@ export function UsageReview({ points }: { points: Observation[] }) {
   const trend = analyzeContextTrend(points);
   const { peak, largestIncrease, compactions, validPoints } = trend.metrics;
   const rows = points.map((p, i) => ({ ...p, delta: trend.steps[i]?.delta }));
-  const latest = [...rows].reverse().find((p) => !p.compacted && p.input != null);
+  let latestIndex = -1;
+  rows.forEach((p, i) => {
+    if (!p.compacted && p.input != null) latestIndex = i;
+  });
+  const latest = latestIndex >= 0 ? rows[latestIndex] : undefined;
   const [hover, setHover] = useState<number>();
   const [located, setLocated] = useState<TrendLocation>();
   // Switching sessions remounts this component through key={session}; the
@@ -128,10 +132,10 @@ export function UsageReview({ points }: { points: Observation[] }) {
   const locatedIndex = located
     ? rows.findIndex((_, i) => sameLocation(trend.steps[i], located))
     : -1;
-  const active = hover != null ? rows[hover] : locatedIndex >= 0 ? rows[locatedIndex] : latest;
-  const activeCompaction = active
-    ? trend.compactions.find((c) => sameLocation(c, active))
-    : undefined;
+  const activeIndex = hover != null ? hover : locatedIndex >= 0 ? locatedIndex : latestIndex;
+  const active = activeIndex >= 0 ? rows[activeIndex] : undefined;
+  const activeCompaction =
+    activeIndex >= 0 ? trend.compactions.find((c) => sameLocation(c, trend.steps[activeIndex])) : undefined;
   const toggle = (loc?: TrendLocation) => {
     if (!loc) return;
     setLocated((current) => (sameLocation(current, loc) ? undefined : loc));
@@ -254,7 +258,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
               </div>
             )}
             <p>
-              绿色柱表示单次请求的输入量，橙线标记压缩。点击最大增长或压缩节点可定位对应轮次。相邻输入差与压缩前后观测差仅反映
+              绿色柱表示单次请求的输入量，橙线标记压缩。点击最大增长或压缩节点可定位对应轮次。相邻输入差（与上一次有效观测相比）与压缩前后观测差仅反映
               Token 观测变化，不代表节省费用，也不能直接归因于某个工具或压缩操作。
             </p>
           </>

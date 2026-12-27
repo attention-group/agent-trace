@@ -6,11 +6,14 @@ package main
 // value that has no supporting observation stays nil and is rendered as
 // unknown instead of zero.
 
-// trendLocation identifies one observation without relying on its array index.
+// trendLocation identifies one observation in recorded order. Index is the
+// zero-based position in that order and keeps observations distinguishable when
+// they share the same session key, turn and timestamp.
 type trendLocation struct {
 	SessionKey string `json:"sessionKey,omitempty"`
 	Turn       int    `json:"turn"`
 	At         int64  `json:"at"`
+	Index      int    `json:"index"`
 }
 
 type trendStep struct {
@@ -62,8 +65,8 @@ func analyzeContextTrend(points []sessionObservation) contextTrend {
 	// input. A second compaction before any valid input leaves the earlier
 	// marker unresolved instead of attributing the next input to both.
 	pending := []int{}
-	for _, point := range points {
-		loc := trendLocation{SessionKey: point.SessionKey, Turn: point.Turn, At: point.At}
+	for i, point := range points {
+		loc := trendLocation{SessionKey: point.SessionKey, Turn: point.Turn, At: point.At, Index: i}
 		step := trendStep{trendLocation: loc, Compacted: point.Compacted}
 		if point.Compacted {
 			out.Metrics.Compactions++

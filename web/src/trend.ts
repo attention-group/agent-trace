@@ -5,6 +5,8 @@ export type TrendLocation = {
   sessionKey?: string;
   turn: number;
   at: number;
+  /** Zero-based position in recorded observation order; disambiguates identical timestamps. */
+  index: number;
 };
 
 export type TrendStep = TrendLocation & {
@@ -36,10 +38,11 @@ export type ContextTrend = {
   compactions: CompactionTrend[];
 };
 
-const location = (p: Observation): TrendLocation => ({
+const location = (p: Observation, index: number): TrendLocation => ({
   ...(p.sessionKey ? { sessionKey: p.sessionKey } : {}),
   turn: p.turn || 0,
   at: p.at,
+  index,
 });
 
 const isInput = (p: Observation) => !p.compacted && p.input != null && p.input >= 0;
@@ -58,8 +61,9 @@ export function analyzeContextTrend(points: Observation[]): ContextTrend {
   };
   let previous: number | undefined;
   let pending: number[] = [];
-  for (const p of points) {
-    const loc = location(p);
+  for (let index = 0; index < points.length; index++) {
+    const p = points[index];
+    const loc = location(p, index);
     const step: TrendStep = { ...loc, compacted: !!p.compacted };
     if (p.compacted) {
       result.metrics.compactions++;
@@ -102,7 +106,12 @@ export function analyzeContextTrend(points: Observation[]): ContextTrend {
 }
 
 export const sameLocation = (a?: TrendLocation, b?: TrendLocation) =>
-  !!a && !!b && a.at === b.at && a.turn === b.turn && (a.sessionKey ?? "") === (b.sessionKey ?? "");
+  !!a &&
+  !!b &&
+  a.index === b.index &&
+  a.at === b.at &&
+  a.turn === b.turn &&
+  (a.sessionKey ?? "") === (b.sessionKey ?? "");
 
 export const signedDelta = (n?: number | null) => (n == null ? "未知" : (n > 0 ? "+" : "") + n.toLocaleString("en-US"));
 

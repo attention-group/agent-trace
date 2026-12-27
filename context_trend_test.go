@@ -79,19 +79,60 @@ func TestContextTrendLocationsForGrowthPeakAndCompaction(t *testing.T) {
 	if c.SessionKey != key || c.Turn != 2 || c.At != 1770689580000 {
 		t.Fatalf("unexpected compaction location: %+v", c)
 	}
+	if trend.PeakAt.Index != 4 || trend.Steps[4].Index != trend.PeakAt.Index {
+		t.Fatalf("unexpected peak index: %+v", trend.PeakAt)
+	}
 	raw := mustJSON(t, trend)
 	for _, want := range []string{
 		`"largestIncrease":2600`,
-		`"largestIncreaseAt":{"sessionKey":"` + key + `","turn":1,"at":1770689100000}`,
+		`"largestIncreaseAt":{"sessionKey":"` + key + `","turn":1,"at":1770689100000,"index":1}`,
 		`"peak":12500`,
-		`"compactions":[{"sessionKey":"` + key + `","turn":2,"at":1770689580000,"before":12500,"after":3400,"delta":-9100}]`,
+		`"compactions":[{"sessionKey":"` + key + `","turn":2,"at":1770689580000,"index":5,"before":12500,"after":3400,"delta":-9100}]`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("trend JSON missing %s: %s", want, raw)
 		}
 	}
-	if !strings.Contains(raw, `"steps":[{"sessionKey":"`+key+`","turn":1,"at":1770688920000,"input":4200,"delta":null}`) {
+	if !strings.Contains(raw, `"steps":[{"sessionKey":"`+key+`","turn":1,"at":1770688920000,"index":0,"input":4200,"delta":null}`) {
 		t.Fatalf("first step must serialize unknown delta as null: %s", raw)
+	}
+}
+
+func TestContextTrendSameTimestampLocationsStayDistinct(t *testing.T) {
+	at := int64(1767225600000) // 2026-01-01T00:00:00.000Z
+	input := func(v int64) *int64 { return &v }
+	keys := sessionKeys{ProjectID: "project-a", SessionKey: "session-a"}
+	points := []sessionObservation{
+		{keys, observation{Session: "same-ms", Project: "p", At: at, Turn: 1, Source: sourceTokenUsageRecord, Input: input(100)}},
+		{keys, observation{Session: "same-ms", Project: "p", At: at, Turn: 1, Source: sourceTokenUsageRecord, Input: input(160)}},
+		{keys, observation{Session: "same-ms", Project: "p", At: at, Turn: 1, Source: sourceCompaction, Compacted: true}},
+	}
+	trend := analyzeContextTrend(points)
+	if trend.Metrics.LargestIncrease == nil || *trend.Metrics.LargestIncrease != 60 {
+		t.Fatalf("expected largest increase 60, got %v", trend.Metrics.LargestIncrease)
+	}
+	if trend.LargestIncreaseAt == nil || trend.LargestIncreaseAt.Index != 1 {
+		t.Fatalf("largest increase must point at observation 1: %+v", trend.LargestIncreaseAt)
+	}
+	if len(trend.Compactions) != 1 || trend.Compactions[0].Index != 2 {
+		t.Fatalf("compaction must point at observation 2: %+v", trend.Compactions)
+	}
+	for i, step := range trend.Steps {
+		if step.Index != i {
+			t.Fatalf("step %d has index %d", i, step.Index)
+		}
+	}
+	if trend.LargestIncreaseAt.Index == trend.Steps[0].Index ||
+		trend.Compactions[0].Index == trend.LargestIncreaseAt.Index ||
+		trend.Compactions[0].Index == trend.Steps[0].Index {
+		t.Fatalf("same-timestamp locations must be distinguishable: growth=%+v compaction=%+v", trend.LargestIncreaseAt, trend.Compactions[0])
+	}
+	raw := mustJSON(t, trend)
+	if !strings.Contains(raw, `"largestIncreaseAt":{"sessionKey":"session-a","turn":1,"at":1767225600000,"index":1}`) {
+		t.Fatalf("growth location JSON must carry index 1: %s", raw)
+	}
+	if !strings.Contains(raw, `"compactions":[{"sessionKey":"session-a","turn":1,"at":1767225600000,"index":2,"before":160,"after":null,"delta":null}]`) {
+		t.Fatalf("compaction location JSON must carry index 2: %s", raw)
 	}
 }
 
