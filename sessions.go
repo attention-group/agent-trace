@@ -28,6 +28,10 @@ type sessionReader struct {
 }
 
 type rollout struct {
+	generation               int64
+	committed                int
+	partial                  bool
+	lastPointOffset          int64
 	cwd                      string
 	root                     string
 	unpairedCount            int
@@ -91,6 +95,14 @@ type sessionSnapshot struct {
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.index != nil {
+		select {
+		case <-s.index.done:
+			s.index.retryable = false
+		case <-ctx.Done():
+			return sessionSnapshot{}, ctx.Err()
+		}
+	}
 	result := sessionSnapshot{Source: "codex", Calls: []Call{}}
 	next := make(map[string]*rollout)
 	// A copied rollout can contain the same session and call IDs.
@@ -119,7 +131,11 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 				return ctx.Err()
 			}
 			result.Skipped++
-			return nil
+			if s.index == nil || s.index.db == nil || s.files[path] == nil {
+				return nil
+			}
+			s.index.retryable = true
+			file = s.files[path]
 		}
 		next[path] = file
 		keys := keysForSession("codex", file.root, file.session)
@@ -179,22 +195,48 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 	r := s.files[path]
 	if r == nil || !os.SameFile(r.info, info) || info.Size() < r.info.Size() ||
 		(info.Size() == r.info.Size() && !info.ModTime().Equal(r.info.ModTime())) {
-		r = &rollout{records: make(map[string]*Call), project: "未指定项目"}
+		var generation int64
+		if r != nil {
+			generation = r.generation + 1
+		}
+		r = &rollout{records: make(map[string]*Call), project: "未指定项目", generation: generation}
 	}
 	r.info = info
 	if r.offset == info.Size() {
 		return r, nil
 	}
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, r.offset, info.Size()-r.offset), 64<<10)
+	if s.index != nil && s.index.db != nil {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		err = s.ingest(ctx, r, stableKey("source", filepath.ToSlash(absolute)), reader)
+		if err != nil {
+			s.index.retryable = true
+		}
+		return r, ctx.Err()
+	}
+	err = scanLines(ctx, reader, func(line []byte, size int64) error {
+		if line == nil || !r.consume(line, &s.nextID) {
+			r.skipped++
+		}
+		r.offset += size
+		return nil
+	})
+	return r, err
+}
+
+func scanLines(ctx context.Context, reader *bufio.Reader, visit func([]byte, int64) error) error {
 	var line []byte
 	var size int64
 	for {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		part, err := reader.ReadSlice('\n')
 		if err == io.EOF {
-			break
+			return nil
 		} // retry a partial last record on refresh
 		size += int64(len(part))
 		if size <= maxRecordBytes {
@@ -204,16 +246,17 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if size > maxRecordBytes || !r.consume(line, &s.nextID) {
-			r.skipped++
+		if size > maxRecordBytes {
+			line = nil
 		}
-		r.offset += size
+		if err := visit(line, size); err != nil {
+			return err
+		}
 		size = 0
 		line = line[:0]
 	}
-	return r, nil
 }
 
 type event struct {
@@ -256,6 +299,10 @@ func (r *rollout) consume(line []byte, nextID *int64) bool {
 	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
+	return r.apply(e, line, nextID)
+}
+
+func (r *rollout) apply(e event, line []byte, nextID *int64) bool {
 	p := e.Payload
 	r.observe(e)
 	switch e.Type {

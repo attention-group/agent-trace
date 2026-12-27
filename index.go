@@ -1,29 +1,36 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
 )
 
 type indexInit struct {
-	done chan struct{}
-	err  error
+	done      chan struct{}
+	db        *sql.DB
+	err       error
+	retryable bool
 }
 
 func startIndex(path string) *indexInit {
 	i := &indexInit{done: make(chan struct{})}
 	go func() {
-		i.err = initIndex(path)
+		i.db, i.err = openIndex(path)
 		close(i.done)
 	}()
 	return i
 }
 
 type indexStatus struct {
-	Enabled bool `json:"enabled"`
-	Ready   bool `json:"ready"`
-	Failed  bool `json:"failed"`
+	Enabled   bool `json:"enabled"`
+	Ready     bool `json:"ready"`
+	Failed    bool `json:"failed"`
+	Committed int  `json:"committed"`
+	Skipped   int  `json:"skipped"`
+	Partial   int  `json:"partial"`
+	Retryable bool `json:"retryable"`
 }
 
 func (s *sessionReader) indexStatus() indexStatus {
@@ -32,21 +39,41 @@ func (s *sessionReader) indexStatus() indexStatus {
 	}
 	select {
 	case <-s.index.done:
-		return indexStatus{Enabled: true, Ready: s.index.err == nil, Failed: s.index.err != nil}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		status := indexStatus{Enabled: true, Ready: s.index.err == nil, Failed: s.index.err != nil, Retryable: s.index.retryable}
+		if status.Ready {
+			for _, file := range s.files {
+				status.Committed += file.committed
+				status.Skipped += file.skipped
+				if file.partial {
+					status.Partial++
+				}
+			}
+		}
+		return status
 	default:
 		return indexStatus{Enabled: true}
 	}
 }
 
-func initIndex(path string) error {
+func openIndex(path string) (*sql.DB, error) {
 	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
-		return errors.New("index cannot be a rollout")
+		return nil, errors.New("index cannot be a rollout")
 	}
 	db, err := openSQLite(path, "mode=rwc&_pragma=foreign_keys(1)&_pragma=busy_timeout(1000)")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := initializeSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func initializeSchema(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err

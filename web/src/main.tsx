@@ -231,8 +231,8 @@ function Timeline({
   );
 }
 
-function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; busy: boolean }) {
-  const index = useIndexStatus();
+function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => void; busy: boolean; error: string }) {
+  const index = useIndexStatus(data);
   const [page, setPage] = useState(0);
   const [project, setProject] = useState("");
   const [session, setSession] = useState("");
@@ -359,6 +359,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
         </header>
         <div className="content">
           <IndexStatus state={index} />
+          {error && <div role="alert" className="index-status retry">刷新失败，保留上次结果。{error}</div>}
           <div className="between heading">
             <h1>
               {(selected || tool) && (
@@ -512,7 +513,7 @@ function Board({ data, refresh, busy }: { data: Snapshot; refresh: () => void; b
               )}
               {local && selected && (
                 <div className="review" key={session}>
-                  <TraceContext.Provider value={{ indexReady: index === "ready", sessionKey: session }}>
+                  <TraceContext.Provider value={{ indexReady: index?.label === "ready", sessionKey: session }}>
                     <UsageReview points={selected.points} />
                   </TraceContext.Provider>
                   <FileReview calls={selected.calls} />
@@ -622,15 +623,15 @@ function App() {
   useEffect(() => {
     void refresh();
   }, []);
-  return error ? (
+  return data ? (
+    <Board data={data} refresh={refresh} busy={busy} error={error} />
+  ) : error ? (
     <div className="empty">
       {error}
       <button className="more" onClick={refresh}>
         重试
       </button>
     </div>
-  ) : data ? (
-    <Board data={data} refresh={refresh} busy={busy} />
   ) : (
     <div className="empty">正在读取工具调用，首次扫描可能需要一些时间…</div>
   );
