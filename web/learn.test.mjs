@@ -1,0 +1,201 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import {
+  formatLocalDateTime,
+  inRange,
+  localDateString,
+  parseLocalDate,
+  resolveRange,
+  spanLabel,
+  timezoneLabel,
+  withRange,
+} from "./src/learnRange.ts";
+
+const HOUR = 3_600_000;
+
+test("range helpers keep start included, end excluded and label real lengths", () => {
+  const range = { from: 1_700_000_000_000, to: 1_700_086_400_000 };
+  assert.equal(inRange(range.from - 1, range), false);
+  assert.equal(inRange(range.from, range), true);
+  assert.equal(inRange(range.from + 1, range), true);
+  assert.equal(inRange(range.to - 1, range), true);
+  assert.equal(inRange(range.to, range), false);
+  assert.equal(inRange(range.to + 1, range), false);
+
+  assert.equal(spanLabel(7 * HOUR), "7 小时");
+  assert.equal(spanLabel(23 * HOUR), "23 小时");
+  assert.equal(spanLabel(25 * HOUR), "25 小时");
+  assert.equal(spanLabel(24 * HOUR), "24 小时");
+  assert.equal(spanLabel(7 * 24 * HOUR), "7 天");
+  assert.equal(spanLabel(30 * 24 * HOUR), "30 天");
+  assert.equal(spanLabel(47 * HOUR), "47 小时");
+  assert.equal(spanLabel(49 * HOUR), "2 天 1 小时");
+  assert.equal(spanLabel(23.5 * HOUR), "23.5 小时");
+});
+
+test("local date parsing is strict and date strings use local fields", () => {
+  const parsed = parseLocalDate("2026-01-15");
+  assert.ok(parsed);
+  assert.deepEqual(
+    [parsed.getFullYear(), parsed.getMonth(), parsed.getDate()],
+    [2026, 0, 15],
+  );
+  assert.equal(parseLocalDate("2026-02-30"), null);
+  assert.equal(parseLocalDate("2026-13-01"), null);
+  assert.equal(parseLocalDate("2026-1-5"), null);
+  assert.equal(parseLocalDate(""), null);
+  assert.equal(localDateString(new Date(2026, 0, 5, 23, 59)), "2026-01-05");
+  assert.equal(formatLocalDateTime(new Date(2026, 0, 5, 8, 7).getTime()), "2026-01-05 08:07");
+  assert.match(timezoneLabel(new Date(2026, 0, 5)), /（UTC[+-]\d{2}:\d{2}）$/);
+});
+
+test("changing the range clears the previous selection", () => {
+  const before = { choice: { mode: "custom", start: "2026-01-10", end: "2026-01-12" }, picked: ["snippet-a", "snippet-b"] };
+  const after = withRange(before, { mode: "recent", days: 7 });
+  assert.deepEqual(after.choice, { mode: "recent", days: 7 });
+  assert.deepEqual(after.picked, []);
+  assert.deepEqual(before.picked, ["snippet-a", "snippet-b"]);
+});
+
+test("custom and recent ranges resolve to half-open local midnights", () => {
+  const today = new Date(2026, 0, 15, 10, 30);
+  const sameDay = resolveRange({ mode: "custom", start: "2026-01-15", end: "2026-01-15" }, today);
+  assert.equal(sameDay.ok, true);
+  if (sameDay.ok) {
+    assert.deepEqual(sameDay.range, {
+      from: new Date(2026, 0, 15).getTime(),
+      to: new Date(2026, 0, 16).getTime(),
+    });
+    assert.equal(sameDay.spanMs, sameDay.range.to - sameDay.range.from);
+  }
+
+  const reversed = resolveRange({ mode: "custom", start: "2026-01-12", end: "2026-01-10" }, today);
+  assert.equal(reversed.ok, false);
+  if (!reversed.ok) assert.match(reversed.error, /结束日期不能早于开始日期/);
+
+  const missing = resolveRange({ mode: "custom", start: "2026-01-10", end: "" }, today);
+  assert.equal(missing.ok, false);
+
+  const recent = resolveRange({ mode: "recent", days: 7 }, today);
+  assert.equal(recent.ok, true);
+  if (recent.ok) {
+    assert.equal(recent.range.from, new Date(2026, 0, 9).getTime());
+    assert.equal(recent.range.to, new Date(2026, 0, 16).getTime());
+    assert.equal(recent.startDate, "2026-01-09");
+    assert.equal(recent.endDate, "2026-01-15");
+  }
+
+  assert.equal(resolveRange({ mode: "recent", days: 0 }, today).ok, false);
+});
+
+async function openLearn(t, time, timezoneId) {
+  const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
+  const url = "http://127.0.0.1:19531/learn.html";
+  const server = spawn("./bin/agent-trace", ["-demo", "-port", "19531"], {
+    stdio: "inherit",
+    env: { ...process.env, HOME: home, CODEX_HOME: home },
+  });
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      const done = once(server, "exit");
+      server.kill();
+      await done;
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  let ready = false;
+  for (let n = 0; n < 60; n++) {
+    if (server.exitCode !== null) break;
+    if (
+      await fetch(url)
+        .then((r) => r.ok)
+        .catch(() => false)
+    ) {
+      ready = true;
+      break;
+    }
+    await delay(150);
+  }
+  assert.ok(ready, "demo server did not start");
+  const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
+  t.after(() => browser.close());
+  const context = await browser.newContext({
+    viewport: { width: 1366, height: 900 },
+    timezoneId,
+    locale: "zh-CN",
+  });
+  const p = await context.newPage();
+  p.setDefaultTimeout(8000);
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  await p.clock.setFixedTime(time);
+  await p.goto(url);
+  return { p, errors };
+}
+
+test("learn page: today, recent and custom range select local midnights", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openLearn(t, new Date("2026-01-15T02:00:00Z"), "Asia/Shanghai");
+  assert.equal(await p.getByRole("heading", { name: "个人学习" }).count(), 1);
+  assert.match(await p.locator(".learn-zone").innerText(), /时区：Asia\/Shanghai（UTC\+08:00）/);
+
+  const query = p.getByRole("button", { name: "查询学习候选" });
+  const today = p.getByRole("button", { name: "今天" });
+  assert.equal(await today.getAttribute("aria-pressed"), "true");
+  let summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-01-15 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-01-16 00:00/);
+  assert.match(summary, /窗口长度\s*24 小时/);
+
+  await p.getByRole("button", { name: "最近 7 天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-01-09 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-01-09 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-01-16 00:00/);
+  assert.match(summary, /窗口长度\s*7 天/);
+
+  await query.click();
+  await p.locator(".learn-confirmed").waitFor();
+  assert.match(await p.locator(".learn-confirmed").innerText(), /2026-01-09 00:00 → 2026-01-16 00:00/);
+
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByRole("alert").waitFor();
+  assert.match(await p.getByRole("alert").innerText(), /请选择开始日期和结束日期/);
+  assert.equal(await query.isDisabled(), true);
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+
+  await p.getByLabel("开始日期").fill("2026-01-10");
+  await p.getByLabel("结束日期").fill("2026-01-12");
+  await p.locator(".learn-summary").filter({ hasText: "2026-01-13 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-01-10 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-01-13 00:00/);
+  assert.match(summary, /窗口长度\s*3 天/);
+  assert.equal(await query.isDisabled(), false);
+  await query.click();
+  await p.locator(".learn-confirmed").waitFor();
+  assert.match(await p.locator(".learn-confirmed").innerText(), /2026-01-10 00:00 → 2026-01-13 00:00/);
+
+  await p.getByLabel("结束日期").fill("2026-01-09");
+  await p.getByRole("alert").waitFor();
+  assert.match(await p.getByRole("alert").innerText(), /结束日期不能早于开始日期，无法查询/);
+  assert.equal(await query.isDisabled(), true);
+  assert.equal(await p.locator(".learn-summary").count(), 0);
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+  await query.click({ force: true });
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+
+  await p.getByRole("button", { name: "今天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-01-15 00:00" }).waitFor();
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+  await p.getByRole("button", { name: "自定义" }).click();
+  assert.equal(await p.getByLabel("开始日期").inputValue(), "");
+  assert.equal(await p.getByLabel("结束日期").inputValue(), "");
+  assert.deepEqual(errors, []);
+});

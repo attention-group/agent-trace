@@ -50,3 +50,5 @@ jobs:
         run: node --test web/dashboard.test.mjs
       - name: Test usage sources in Chrome
         run: node --test web/usage.test.mjs
+      - name: Test learning range in Chrome
+        run: node --test web/learn.test.mjs
