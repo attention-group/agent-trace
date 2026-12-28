@@ -9,6 +9,14 @@ import (
 	"testing"
 )
 
+func initIndex(path string) error {
+	db, err := openIndex(path)
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
+
 func TestIndexReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trace #1.db")
 	if err := initIndex(path); err != nil {

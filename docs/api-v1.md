@@ -18,7 +18,7 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 
 ## D02 索引状态
 
-`GET /api/index/status` 在所有模式下可用。响应仅包含三个布尔字段，不返回路径或底层错误。
+`GET /api/index/status` 在所有模式下可用。以下三个布尔字段表示初始化状态，不返回路径或底层错误。
 
 | 状态 | enabled | ready | failed |
 | --- | --- | --- | --- |
@@ -30,6 +30,19 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或当前版本的 Agent Trace 索引。重开时会核对应用标识、版本号和六张表在 `sqlite_schema` 中的建表语句。若语句文本与本版本不一致（包括手工调整格式），初始化失败并保留原库。
 
 就绪仅表示表结构已建立或通过校验，本阶段仍沿用 `/api/calls`。分析组件可通过 `web/src/IndexStatus.tsx` 导出的 `TraceContext` 获取 `indexReady` 和当前会话的 `sessionKey`。
+
+## D03 导入进度
+
+首次读取和刷新 `/api/calls` 时按文件导入，每批最多 100 个完整行。事件以源路径摘要、代次和行首字节偏移去重。事件元数据、调用、用量及最后完整行的结束偏移一起提交。索引不保存原始行、命令参数或输出正文。
+
+`GET /api/index/status` 增加当前扫描范围的四个字段。未启用时计数为 0。
+
+- `committed` 是已提交的有效记录数，按来源行计数。
+- `skipped` 是已提交批次中损坏或超长的行数。
+- `partial` 是等待换行的尾行数，不消耗偏移。
+- `retryable` 表示导入中断。表结构仍然可用，`ready` 和 `TraceContext.indexReady` 均为 true。查询只读取已提交的数据，刷新会从上次成功提交的位置重试。
+
+本阶段重启时仍重读文件以恢复内存状态。页面沿用快照，暂不从数据库查询历史代次。
 
 ## 后续索引模式约定
 

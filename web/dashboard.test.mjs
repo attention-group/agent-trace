@@ -5,6 +5,7 @@ import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
@@ -140,6 +141,52 @@ test(
     await p.unroute("**/api/index/status");
     await p.getByText("索引已就绪").waitFor();
     assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "index progress separates skipped lines from incomplete tails and survives a status failure",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, logs, url } = await openDashboard(t, (home, logs) => [
+      "-sessions", logs, "-index", join(home, "index.db"),
+    ]);
+    const file = join(logs, "progress.jsonl");
+    await writeFile(file, '{"type":"session_meta","payload":{"id":"demo"}}\nbad\n{"type":"turn_');
+    await p.goto(url);
+    const bar = p.getByRole("status").filter({ hasText: "已提交" });
+    await bar.getByText("已提交 1 条").waitFor();
+    await bar.getByText("跳过坏行 1 条").waitFor();
+    await bar.getByText("待补全尾行 1 条").waitFor();
+    const refresh = p.getByRole("button", { name: "刷新" });
+    await p.route("**/api/calls", (route) => route.abort(), { times: 1 });
+    await refresh.click();
+    await p.getByRole("alert").filter({ hasText: "保留上次结果" }).waitFor();
+    assert.match(await bar.innerText(), /已提交 1 条/);
+    await p.route("**/api/index/status", (route) => route.abort(), { times: 1 });
+    await refresh.click();
+    await bar.getByText("无法读取索引状态").waitFor();
+    assert.match(await bar.innerText(), /已提交 1 条/);
+    await appendFile(file, 'context"}\n');
+    // Hold a real writer lock while the service tries to commit the completed tail.
+    const db = new DatabaseSync(join(logs, "..", "index.db"));
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      await refresh.click();
+      await bar.getByText("导入中断，点击刷新重试").waitFor();
+      const status = await (await fetch(url + "api/index/status")).json();
+      assert.equal(status.ready, true);
+      assert.equal(status.retryable, true);
+      assert.equal(status.committed, 1);
+      assert.match(await bar.innerText(), /已提交 1 条/);
+    } finally {
+      db.close();
+    }
+    await refresh.click();
+    await bar.getByText("已提交 2 条").waitFor();
+    await bar.getByText("索引已就绪").waitFor();
+    await bar.getByText("待补全尾行 0 条").waitFor();
+    assert.match(await bar.innerText(), /跳过坏行 1 条/);
   },
 );
 
