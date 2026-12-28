@@ -12,7 +12,7 @@ const signed = (n?: number) => (n == null ? "—" : signedDelta(n));
 const deltaText = (n?: number) => (n == null ? "未知" : signedDelta(n));
 const actions = { add: "新增", update: "修改", delete: "删除", move: "移动" };
 
-function Change({ c, file, index }: { c: Call; file: FileEdit; index: number }) {
+function Change({ c, file, index, onStale }: { c: Call; file: FileEdit; index: number; onStale: () => void }) {
   const [result, setResult] = useState<{ diff: string; truncated: boolean }>();
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -28,6 +28,10 @@ function Change({ c, file, index }: { c: Call; file: FileEdit; index: number }) 
         method: "POST",
         headers: { "X-Agent-Trace": "view-diff" },
       });
+      if (response.status === 409) {
+        onStale();
+        return;
+      }
       if (!response.ok) throw Error();
       setResult(await response.json());
     } catch {
@@ -89,6 +93,10 @@ function Change({ c, file, index }: { c: Call; file: FileEdit; index: number }) 
 }
 
 export function Files({ calls }: { calls: Call[] }) {
+  const [stale, setStale] = useState<Call>();
+  if (stale && calls.includes(stale)) {
+    return <p role="alert">来源已失效，请刷新会话后重新查看差异。</p>;
+  }
   const edits = [...calls]
     .reverse()
     .flatMap((c) => (c.files ?? []).map((file, index) => ({ c, file, index })));
@@ -102,6 +110,7 @@ export function Files({ calls }: { calls: Call[] }) {
           c={c}
           file={file}
           index={index}
+          onStale={() => setStale(c)}
         />
       ))}
     </div>

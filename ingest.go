@@ -2,9 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"maps"
 	"time"
 )
@@ -21,6 +25,7 @@ type indexedEvent struct {
 // Keep those changes private until SQLite has committed the whole batch.
 type importBatch struct {
 	rollout
+	digest       [sha256.Size]byte
 	nextID       int64
 	events       []indexedEvent
 	pointOffsets []int64
@@ -65,18 +70,73 @@ func (b *importBatch) parse(r *rollout, line []byte) bool {
 	return true
 }
 
-func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, reader *bufio.Reader) error {
-	db := s.index.db
-	if r.offset == 0 && r.generation == 0 {
-		var end int64
-		err := db.QueryRowContext(ctx, "SELECT generation, byte_offset FROM import_cursors WHERE source_id=?", source).Scan(&r.generation, &end)
-		if err != nil && err != sql.ErrNoRows {
+// On restart replay the committed prefix into private parser state. Publish
+// it only if the bytes still match the checkpoint, even for equal file sizes.
+func (s *sessionReader) restorePrefix(ctx context.Context, r *rollout, source string, f io.ReaderAt) error {
+	var generation, end int64
+	var want []byte
+	err := s.index.db.QueryRowContext(ctx, `SELECT generation,byte_offset,prefix_sha256
+		FROM import_cursors LEFT JOIN source_fingerprints USING(source_id) WHERE source_id=?`, source).Scan(&generation, &end, &want)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	r.prefix = sha256.New()
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if len(want) == sha256.Size && end <= r.info.Size() {
+		replay := rollout{source: source, info: r.info, records: make(map[string]*Call), project: "未指定项目", generation: generation, prefix: r.prefix}
+		nextID := s.nextID
+		reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, end), 64<<10)
+		err := scanLines(ctx, reader, replay.prefix, func(line []byte, size int64) error {
+			var e event
+			before := len(replay.history.points)
+			if json.Unmarshal(line, &e) != nil || e.Type == "" || !replay.apply(e, line, &nextID) {
+				replay.skipped++
+			} else {
+				replay.committed++
+			}
+			if len(replay.history.points) > before {
+				replay.lastPointOffset = replay.offset
+			}
+			replay.offset += size
+			return nil
+		})
+		if err != nil {
 			return err
 		}
-		if end > r.info.Size() {
-			r.generation++
+		if replay.offset == end && bytes.Equal(replay.prefix.Sum(nil), want) {
+			if r.offset == 0 || r.offset != end || r.generation != generation {
+				replay.resumed = end > 0
+				*r, s.nextID = replay, nextID
+			}
+			return nil
 		}
 	}
+	*r = rollout{source: source, info: r.info, records: make(map[string]*Call), project: "未指定项目",
+		generation: generation + 1, rebuild: true, prefix: sha256.New()}
+	return nil
+}
+
+func (r *rollout) matchesPrefix(f io.ReaderAt) bool {
+	h := sha256.New()
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, r.offset))
+	return err == nil && n == r.offset && bytes.Equal(h.Sum(nil), r.prefix.Sum(nil))
+}
+
+func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, f io.ReaderAt) error {
+	db := s.index.db
+	// A rewrite can grow the file too. Verify the committed bytes without
+	// parsing them again before treating the new suffix as an append.
+	if r.prefix != nil && !r.matchesPrefix(f) {
+		r.prefix = nil
+	}
+	if r.prefix == nil {
+		if err := s.restorePrefix(ctx, r, source, f); err != nil {
+			return err
+		}
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, r.offset, r.info.Size()-r.offset), 64<<10)
 	var b *importBatch
 	flush := func() error {
 		if b == nil {
@@ -85,12 +145,8 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, r
 		if err := b.commit(ctx, db, source); err != nil {
 			return err
 		}
-		if len(b.superseded) > 0 {
-			session := keysForSession("codex", b.root, b.session).SessionKey
-			for id := range b.records {
-				delete(b.superseded, stableKey("call", session, id))
-			}
-		}
+		b.rebuilt = b.rebuilt || b.rebuild
+		b.rebuild = false
 		maps.Copy(r.records, b.records)
 		b.records = r.records
 		if n := len(r.history.points); n > 0 {
@@ -100,7 +156,7 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, r
 		b = nil
 		return nil
 	}
-	err := scanLines(ctx, reader, func(line []byte, size int64) error {
+	err := scanLines(ctx, reader, r.prefix, func(line []byte, size int64) error {
 		if b == nil {
 			b = newBatch(r, s.nextID)
 		}
@@ -110,6 +166,8 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, r
 			b.committed++
 		}
 		b.offset += size
+		// A long partial tail may enter the live hash before the final flush.
+		r.prefix.Sum(b.digest[:0])
 		b.lines++
 		if b.lines == batchLines {
 			return flush()
@@ -119,10 +177,20 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, r
 	if err != nil {
 		return err
 	}
+	if r.rebuild && b == nil {
+		// Even an empty or unfinished replacement invalidates the old rows.
+		r.prefix.Reset()
+		b = newBatch(r, s.nextID)
+		r.prefix.Sum(b.digest[:0])
+	}
 	if err := flush(); err != nil {
 		return err
 	}
 	r.partial = r.offset < r.info.Size()
+	if r.info.Size()-r.offset >= int64(reader.Size()) {
+		// ReadSlice may already have hashed fragments of an unfinished line.
+		r.prefix = nil
+	}
 	return nil
 }
 
@@ -132,6 +200,11 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 		return err
 	}
 	defer tx.Rollback()
+	if b.rebuild {
+		if err := invalidateSource(tx, source); err != nil {
+			return err
+		}
+	}
 	keys := keysForSession("codex", b.root, b.session)
 	var session *string
 	if b.session != "" {
@@ -159,7 +232,7 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 		}
 	}
 	for id, c := range b.records {
-		if err := b.writeCall(tx, keys.SessionKey, id, c); err != nil {
+		if err := writeCall(tx, source, keys.SessionKey, id, c); err != nil {
 			return err
 		}
 	}
@@ -173,15 +246,89 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 			return err
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO import_cursors(source_id,generation,byte_offset) VALUES (?,?,?)
+	result, err := tx.Exec(`INSERT INTO import_cursors(source_id,generation,byte_offset) VALUES (?,?,?)
 		ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation, byte_offset=excluded.byte_offset
-		WHERE (excluded.generation,excluded.byte_offset) > (generation,byte_offset)`, source, b.generation, b.offset); err != nil {
+		WHERE (excluded.generation,excluded.byte_offset) > (generation,byte_offset)`, source, b.generation, b.offset)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("index cursor was not advanced")
+	}
+	if _, err := tx.Exec(`INSERT INTO source_fingerprints(source_id,prefix_sha256) VALUES (?,?)
+		ON CONFLICT(source_id) DO UPDATE SET prefix_sha256=excluded.prefix_sha256`, source, b.digest[:]); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (b *importBatch) writeCall(tx *sql.Tx, session, id string, c *Call) error {
+// Discard derived rows only for this source. Shared sessions still belong
+// to their other copies, and unrelated projects must remain untouched.
+func invalidateSource(tx *sql.Tx, source string) error {
+	rows, err := tx.Query(`SELECT DISTINCT session_key FROM events
+		WHERE source_id=? AND session_key IS NOT NULL`, source)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM token_usage WHERE event_seq IN (SELECT seq FROM events WHERE source_id=?)`, source); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM events WHERE source_id=?", source); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM source_calls WHERE source_id=?", source); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if _, err := tx.Exec("DELETE FROM tool_calls WHERE session_key=?", key); err != nil {
+			return err
+		}
+		// Re-elect the best remaining copy for each call in a shared session.
+		if _, err := tx.Exec(selectCalls+" WHERE session_key=?"+preferCompleted, key); err != nil {
+			return err
+		}
+		var project string
+		err := tx.QueryRow(`SELECT project_id FROM sessions WHERE session_key=?
+			AND NOT EXISTS(SELECT 1 FROM events WHERE session_key=?)`, key, key).Scan(&project)
+		if err == sql.ErrNoRows {
+			if _, err := tx.Exec("UPDATE sessions SET last_activity_ms=COALESCE((SELECT MAX(at_ms) FROM events WHERE session_key=?),0) WHERE session_key=?", key, key); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM sessions WHERE session_key=?", key); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM projects WHERE project_id=?
+			AND NOT EXISTS(SELECT 1 FROM sessions WHERE project_id=?)`, project, project); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const selectCalls = `INSERT INTO tool_calls(call_key,session_key,call_id,tool,started_ms,ended_ms,status,duration_ms,output_bytes)
+	SELECT call_key,session_key,call_id,tool,started_ms,ended_ms,status,duration_ms,output_bytes FROM source_calls`
+
+// Visit completed copies first, then ignore duplicates.
+const preferCompleted = ` ORDER BY status='pending',source_id ON CONFLICT(call_key) DO NOTHING`
+
+func writeCall(tx *sql.Tx, source, session, id string, c *Call) error {
 	status := "unknown"
 	switch {
 	case c.Pending:
@@ -197,11 +344,16 @@ func (b *importBatch) writeCall(tx *sql.Tx, session, id string, c *Call) error {
 		end = &ms
 	}
 	key := stableKey("call", session, id)
-	_, err := tx.Exec(`INSERT INTO tool_calls(call_key,session_key,call_id,tool,started_ms,ended_ms,status,duration_ms,output_bytes)
-		VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(call_key) DO UPDATE SET
+	if _, err := tx.Exec(`INSERT INTO source_calls(call_key,source_id,session_key,call_id,tool,started_ms,ended_ms,status,duration_ms,output_bytes)
+		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(call_key,source_id) DO UPDATE SET
 		tool=excluded.tool,started_ms=excluded.started_ms,ended_ms=excluded.ended_ms,
-		status=excluded.status,duration_ms=excluded.duration_ms,output_bytes=excluded.output_bytes
-		WHERE tool_calls.status='pending' OR excluded.status<>'pending' OR ?`,
-		key, session, id, c.Tool, c.At, end, status, c.Duration, c.Output, b.superseded[key])
+		status=excluded.status,duration_ms=excluded.duration_ms,output_bytes=excluded.output_bytes`,
+		key, source, session, id, c.Tool, c.At, end, status, c.Duration, c.Output); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM tool_calls WHERE call_key=?", key); err != nil {
+		return err
+	}
+	_, err := tx.Exec(selectCalls+" WHERE call_key=?"+preferCompleted, key)
 	return err
 }
