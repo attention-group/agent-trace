@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,7 @@ type sessionReader struct {
 }
 
 type rollout struct {
+	superseded               map[string]bool
 	generation               int64
 	committed                int
 	partial                  bool
@@ -200,6 +202,9 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 			generation = r.generation + 1
 		}
 		r = &rollout{records: make(map[string]*Call), project: "未指定项目", generation: generation}
+		if generation > 0 && s.index != nil && s.index.db != nil {
+			r.superseded = s.replacedCalls(path)
+		}
 	}
 	r.info = info
 	if r.offset == info.Size() {
@@ -225,6 +230,31 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 		return nil
 	})
 	return r, err
+}
+
+// Only a completed call that lost its last copy may revert to pending.
+// Keep the keys across batch boundaries and retries until a new call arrives.
+func (s *sessionReader) replacedCalls(path string) map[string]bool {
+	old := s.files[path]
+	keys := maps.Clone(old.superseded)
+	if keys == nil {
+		keys = make(map[string]bool)
+	}
+	for _, c := range old.records {
+		if !c.Pending {
+			keys[c.CallKey] = true
+		}
+	}
+	for other, file := range s.files {
+		if other != path && file.session == old.session {
+			for _, c := range file.records {
+				if !c.Pending {
+					delete(keys, c.CallKey)
+				}
+			}
+		}
+	}
+	return keys
 }
 
 func scanLines(ctx context.Context, reader *bufio.Reader, visit func([]byte, int64) error) error {

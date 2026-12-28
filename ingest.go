@@ -85,6 +85,12 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, r
 		if err := b.commit(ctx, db, source); err != nil {
 			return err
 		}
+		if len(b.superseded) > 0 {
+			session := keysForSession("codex", b.root, b.session).SessionKey
+			for id := range b.records {
+				delete(b.superseded, stableKey("call", session, id))
+			}
+		}
 		maps.Copy(r.records, b.records)
 		b.records = r.records
 		if n := len(r.history.points); n > 0 {
@@ -153,7 +159,7 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 		}
 	}
 	for id, c := range b.records {
-		if err := writeCall(tx, keys.SessionKey, id, c); err != nil {
+		if err := b.writeCall(tx, keys.SessionKey, id, c); err != nil {
 			return err
 		}
 	}
@@ -175,7 +181,7 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 	return tx.Commit()
 }
 
-func writeCall(tx *sql.Tx, session, id string, c *Call) error {
+func (b *importBatch) writeCall(tx *sql.Tx, session, id string, c *Call) error {
 	status := "unknown"
 	switch {
 	case c.Pending:
@@ -190,10 +196,12 @@ func writeCall(tx *sql.Tx, session, id string, c *Call) error {
 		ms := c.At + *c.Duration
 		end = &ms
 	}
+	key := stableKey("call", session, id)
 	_, err := tx.Exec(`INSERT INTO tool_calls(call_key,session_key,call_id,tool,started_ms,ended_ms,status,duration_ms,output_bytes)
-		VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(call_key) DO UPDATE SET ended_ms=excluded.ended_ms,
+		VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(call_key) DO UPDATE SET
+		tool=excluded.tool,started_ms=excluded.started_ms,ended_ms=excluded.ended_ms,
 		status=excluded.status,duration_ms=excluded.duration_ms,output_bytes=excluded.output_bytes
-		WHERE tool_calls.status='pending' OR excluded.status<>'pending'`,
-		stableKey("call", session, id), session, id, c.Tool, c.At, end, status, c.Duration, c.Output)
+		WHERE tool_calls.status='pending' OR excluded.status<>'pending' OR ?`,
+		key, session, id, c.Tool, c.At, end, status, c.Duration, c.Output, b.superseded[key])
 	return err
 }

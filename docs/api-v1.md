@@ -40,7 +40,7 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 - `committed` 是已提交的有效记录数，按来源行计数。
 - `skipped` 是已提交批次中损坏或超长的行数。
 - `partial` 是等待换行的尾行数，不消耗偏移。
-- `retryable` 表示导入中断。刷新会从上次成功提交的位置重试。
+- `retryable` 表示导入中断。表结构仍然可用，`ready` 和 `TraceContext.indexReady` 均为 true。查询只读取已提交的数据，刷新会从上次成功提交的位置重试。
 
 本阶段重启时仍重读文件以恢复内存状态。页面沿用快照，暂不从数据库查询历史代次。
 

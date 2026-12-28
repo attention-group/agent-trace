@@ -513,7 +513,9 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
               )}
               {local && selected && (
                 <div className="review" key={session}>
-                  <TraceContext.Provider value={{ indexReady: index?.label === "ready", sessionKey: session }}>
+                  <TraceContext.Provider
+                    value={{ indexReady: index?.label === "ready" || index?.label === "retry", sessionKey: session }}
+                  >
                     <UsageReview points={selected.points} />
                   </TraceContext.Provider>
                   <FileReview calls={selected.calls} />
