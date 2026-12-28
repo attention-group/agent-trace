@@ -27,7 +27,7 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 | 表结构已就绪 | true | true | false |
 | 初始化失败 | true | false | true |
 
-仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或当前版本的 Agent Trace 索引。重开时会核对应用标识、版本号和六张表在 `sqlite_schema` 中的建表语句。若语句文本与本版本不一致（包括手工调整格式），初始化失败并保留原库。
+仅 `-sessions <dir> -index <file>` 启用索引。初始化只接受空库或受支持版本的 Agent Trace 索引。重开时会核对应用标识、版本号和该版本各表在 `sqlite_schema` 中的建表语句。若语句文本与本版本不一致（包括手工调整格式），初始化失败并保留原库。
 
 就绪仅表示表结构已建立或通过校验，本阶段仍沿用 `/api/calls`。分析组件可通过 `web/src/IndexStatus.tsx` 导出的 `TraceContext` 获取 `indexReady` 和当前会话的 `sessionKey`。
 
@@ -42,7 +42,13 @@ Context Mode 使用 worktree、agent、session_id 及事件 seq 生成键。内�
 - `partial` 是等待换行的尾行数，不消耗偏移。
 - `retryable` 表示导入中断。表结构仍然可用，`ready` 和 `TraceContext.indexReady` 均为 true。查询只读取已提交的数据，刷新会从上次成功提交的位置重试。
 
-本阶段重启时仍重读文件以恢复内存状态。页面沿用快照，暂不从数据库查询历史代次。
+## D04 来源校验与分析查询
+
+v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重建该文件。重启需重读已提交字节，校验 SHA-256 并在内存恢复待完成调用、轮次和用量去重状态。校验通过后仅导入完整的新行。增长文件也会核对已提交前缀。重建首批提交时同步替换旧代次的派生记录，并从其他副本恢复仍有效的调用。索引不保存日志正文。
+
+`GET /api/index/status` 的 `resumed` 和 `rebuilt` 分别是最近一次扫描从已校验游标恢复和已提交重建首批的文件数。若 `retryable` 为 true，后续批次可能尚未导入完。索引模式下补丁定位绑定来源、代次、偏移和内容，数字 id 仅用于请求当前差异，不用于排序。旧定位返回 409，请刷新当前会话再展开。
+
+分析模块通过 `registerAnalysisRoutes(mux, read)` 接收只读函数 `read(ctx, projectID, sessionKey)`，返回 `[]Call`、`[]sessionObservation` 和错误。两键都必须匹配。调用按时间及稳定键倒序，用量保留记录顺序。结果取自最近一次扫描发布的已提交快照，查询不触发扫描。未启用索引、初始化失败或尚未发布快照时返回 `errIndexUnavailable`，范围不匹配返回 `sql.ErrNoRows`。D05 统计接口由分析模块接入。
 
 ## 后续索引模式约定
 

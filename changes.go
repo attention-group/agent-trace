@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -213,6 +214,14 @@ func (r *rollout) recordPatch(c *Call, e event, line []byte) {
 	}
 	c.Files = edits
 	c.location = patchLocation{r.offset, len(line), sha256.Sum256(line)}
+	// Sequential IDs can be reused after a restart. Reserve the upper half
+	// of JS safe integers for source- and revision-specific patch locations.
+	if r.source != "" {
+		key := stableKey("patch", r.source, strconv.FormatInt(r.generation, 10),
+			strconv.FormatInt(r.offset, 10), hex.EncodeToString(c.location.hash[:]))
+		id, _ := strconv.ParseInt(key[:13], 16, 64)
+		c.ID = 1<<52 | id
+	}
 }
 
 // A browser may request one already indexed patch. Never accept filesystem
@@ -234,6 +243,9 @@ func (s *sessionReader) readDiff(id int64, index int) (string, bool) {
 				return "", false
 			}
 			defer f.Close()
+			if r.source != "" && (r.prefix == nil || !r.matchesPrefix(f)) {
+				return "", false
+			}
 			loc := c.location
 			line := make([]byte, loc.size)
 			if _, err = f.ReadAt(line, loc.offset); err != nil || sha256.Sum256(line) != loc.hash {

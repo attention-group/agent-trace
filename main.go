@@ -99,7 +99,7 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 	}
 	mux := http.NewServeMux()
 	registerTraceRoutes(mux, db, sessions)
-	registerAnalysisRoutes(mux)
+	registerAnalysisRoutes(mux, sessions.readSession)
 	mux.Handle("GET /", http.FileServerFS(web))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
@@ -111,7 +111,7 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 	})
 }
 
-func registerAnalysisRoutes(mux *http.ServeMux) {
+func registerAnalysisRoutes(mux *http.ServeMux, read sessionQuery) {
 	// Analysis currently uses the context observations in /api/calls.
 }
 

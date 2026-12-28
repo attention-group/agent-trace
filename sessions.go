@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,15 +21,19 @@ import (
 // Keep only derived metadata and the last complete line offset in memory.
 // Requests share a cursor, but their responses never reference mutable calls.
 type sessionReader struct {
-	dir    string
-	index  *indexInit
-	mu     sync.Mutex
-	files  map[string]*rollout
-	nextID int64
+	dir       string
+	index     *indexInit
+	mu        sync.Mutex
+	files     map[string]*rollout
+	nextID    int64
+	published map[sessionKeys]*sessionData
 }
 
 type rollout struct {
-	superseded               map[string]bool
+	source                   string
+	prefix                   hash.Hash
+	rebuild                  bool
+	resumed, rebuilt         bool
 	generation               int64
 	committed                int
 	partial                  bool
@@ -178,6 +182,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 		}
 		return a.At > b.At
 	})
+	if s.index != nil && s.index.db != nil {
+		s.publish(result)
+	}
 	return result, nil
 }
 
@@ -202,27 +209,29 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 			generation = r.generation + 1
 		}
 		r = &rollout{records: make(map[string]*Call), project: "未指定项目", generation: generation}
-		if generation > 0 && s.index != nil && s.index.db != nil {
-			r.superseded = s.replacedCalls(path)
-		}
 	}
+	r.resumed, r.rebuilt = false, false
 	r.info = info
-	if r.offset == info.Size() {
+	indexed := s.index != nil && s.index.db != nil
+	if r.offset == info.Size() && (!indexed || r.prefix != nil) {
 		return r, nil
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, r.offset, info.Size()-r.offset), 64<<10)
-	if s.index != nil && s.index.db != nil {
+	if indexed {
 		absolute, err := filepath.Abs(path)
 		if err != nil {
 			return nil, err
 		}
-		err = s.ingest(ctx, r, stableKey("source", filepath.ToSlash(absolute)), reader)
+		r.source = stableKey("source", filepath.ToSlash(absolute))
+		err = s.ingest(ctx, r, r.source, f)
 		if err != nil {
+			// The running hash may include the rolled-back batch.
+			r.prefix = nil
 			s.index.retryable = true
 		}
 		return r, ctx.Err()
 	}
-	err = scanLines(ctx, reader, func(line []byte, size int64) error {
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, r.offset, info.Size()-r.offset), 64<<10)
+	err = scanLines(ctx, reader, nil, func(line []byte, size int64) error {
 		if line == nil || !r.consume(line, &s.nextID) {
 			r.skipped++
 		}
@@ -232,32 +241,7 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 	return r, err
 }
 
-// Only a completed call that lost its last copy may revert to pending.
-// Keep the keys across batch boundaries and retries until a new call arrives.
-func (s *sessionReader) replacedCalls(path string) map[string]bool {
-	old := s.files[path]
-	keys := maps.Clone(old.superseded)
-	if keys == nil {
-		keys = make(map[string]bool)
-	}
-	for _, c := range old.records {
-		if !c.Pending {
-			keys[c.CallKey] = true
-		}
-	}
-	for other, file := range s.files {
-		if other != path && file.session == old.session {
-			for _, c := range file.records {
-				if !c.Pending {
-					delete(keys, c.CallKey)
-				}
-			}
-		}
-	}
-	return keys
-}
-
-func scanLines(ctx context.Context, reader *bufio.Reader, visit func([]byte, int64) error) error {
+func scanLines(ctx context.Context, reader *bufio.Reader, prefix hash.Hash, visit func([]byte, int64) error) error {
 	var line []byte
 	var size int64
 	for {
@@ -268,6 +252,9 @@ func scanLines(ctx context.Context, reader *bufio.Reader, visit func([]byte, int
 		if err == io.EOF {
 			return nil
 		} // retry a partial last record on refresh
+		if prefix != nil {
+			prefix.Write(part)
+		}
 		size += int64(len(part))
 		if size <= maxRecordBytes {
 			line = append(line, part...)

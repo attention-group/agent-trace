@@ -1,0 +1,83 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+)
+
+// Analysis gets the same deduplicated rows and recorded order as /api/calls,
+// without a writer, file access, or an implicit refresh.
+type sessionQuery func(ctx context.Context, projectID, sessionKey string) ([]Call, []sessionObservation, error)
+
+var errIndexUnavailable = errors.New("session index unavailable")
+
+type sessionData struct {
+	calls  []*Call
+	points []*sessionObservation
+}
+
+// Publish only after a successful walk. The snapshot contains committed batches
+// only, including when a later batch failed and must be retried.
+func (s *sessionReader) publish(snap sessionSnapshot) {
+	s.published = make(map[sessionKeys]*sessionData)
+	group := func(keys sessionKeys) *sessionData {
+		if s.published[keys] == nil {
+			s.published[keys] = &sessionData{}
+		}
+		return s.published[keys]
+	}
+	for i := range snap.Calls {
+		c := &snap.Calls[i]
+		d := group(c.sessionKeys)
+		d.calls = append(d.calls, c)
+	}
+	for i := range snap.Context {
+		p := &snap.Context[i]
+		d := group(p.sessionKeys)
+		d.points = append(d.points, p)
+	}
+}
+
+func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey string) ([]Call, []sessionObservation, error) {
+	if s == nil || s.index == nil {
+		return nil, nil, errIndexUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if s.published == nil {
+		return nil, nil, errIndexUnavailable
+	}
+	d := s.published[sessionKeys{ProjectID: projectID, SessionKey: sessionKey}]
+	if d == nil {
+		return nil, nil, sql.ErrNoRows
+	}
+	calls := make([]Call, len(d.calls))
+	for i, row := range d.calls {
+		c := *row
+		c.Files = slices.Clone(c.Files)
+		c.OK, c.Exit = copyValue(c.OK), copyValue(c.Exit)
+		c.Output, c.Duration = copyValue(c.Output), copyValue(c.Duration)
+		c.Subagent = copyValue(c.Subagent)
+		calls[i] = c
+	}
+	points := make([]sessionObservation, len(d.points))
+	for i, row := range d.points {
+		p := *row
+		p.Input, p.Output, p.Cached = copyValue(p.Input), copyValue(p.Output), copyValue(p.Cached)
+		points[i] = p
+	}
+	return calls, points, nil
+}
+
+func copyValue[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}

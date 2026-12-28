@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, mkdir, writeFile, appendFile, readdir, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, appendFile, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -233,6 +233,39 @@ test(
     assert.match(await p.locator("tbody").innerText(), /first_tool/);
     assert.equal(await p.getByLabel("选择项目").locator("option").count(), 3);
     assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "index rebuild discards open diffs, rejects stale requests and keeps the selected session",
+  { timeout: 45000 },
+  async (t) => {
+    const { p, logs, url, errors } = await openDashboard(t, (home, dir) => [
+      "-sessions", dir, "-index", join(home, "index.db"),
+    ]);
+    const path = join(logs, "fixture.jsonl");
+    const original = await readFile("demo/codex/rollout-example.jsonl", "utf8");
+    await writeFile(path, original);
+    await p.goto(url);
+    await p.getByRole("navigation").getByText("会话记录").click();
+    await p.getByRole("table").getByText("example-login").click();
+    const preview = p.locator("pre.patch");
+    const view = p.getByText("查看差异", { exact: true });
+    await view.first().click();
+    assert.match(await preview.innerText(), /return user\?\.id/);
+    await writeFile(path, original.replaceAll("return user", "return test") + "\n");
+    await view.last().click();
+    await p.getByRole("alert").filter({ hasText: "来源已失效" }).waitFor();
+    assert.equal(await preview.count(), 0);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0][0], 409);
+    await p.getByRole("button", { name: "刷新" }).click();
+    await p.getByText(/已重建 1 个文件/).waitFor();
+    assert.equal(await preview.count(), 0);
+    assert.equal(await p.getByText("会话时间线").count(), 1);
+    await view.first().click();
+    assert.match(await preview.innerText(), /return test\?\.id/);
+    assert.equal(errors.length, 1);
   },
 );
 
