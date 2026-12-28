@@ -83,6 +83,7 @@ func TestLocalDayRangeAcrossDSTAndMonthBoundaries(t *testing.T) {
 		{"New York fall back", "2026-11-01", "America/New_York", 25, 0},
 		{"Santiago day before skipped midnight", "2026-09-05", "America/Santiago", 24, 0},
 		{"Santiago skipped midnight", "2026-09-06", "America/Santiago", 23, 1},
+		{"St Johns repeated midnight", "2009-11-01", "America/St_Johns", 25, 0},
 	}
 	const hourMs = int64(time.Hour / time.Millisecond)
 	for _, c := range cases {
@@ -121,6 +122,7 @@ func TestLocalDayRangesAreAdjacentAcrossTransitions(t *testing.T) {
 		{"America/Santiago", [2]string{"2026-09-05", "2026-09-06"}, 47 * 3_600_000},
 		{"America/New_York", [2]string{"2026-03-07", "2026-03-08"}, 47 * 3_600_000},
 		{"America/New_York", [2]string{"2026-10-31", "2026-11-01"}, 49 * 3_600_000},
+		{"America/St_Johns", [2]string{"2009-10-31", "2009-11-01"}, 49 * 3_600_000},
 		{"Asia/Shanghai", [2]string{"2026-01-31", "2026-02-01"}, 48 * 3_600_000},
 	}
 	for _, p := range pairs {
@@ -148,6 +150,61 @@ func TestLocalDayRangesAreAdjacentAcrossTransitions(t *testing.T) {
 				t.Fatalf("joined = %+v span %d, want [%d, %d) span %d", joined, joined.Span(), first.From, second.To, p.wantMs)
 			}
 		})
+	}
+}
+
+func TestLocalDayRangeRepeatedMidnightStartsAtFirstMidnight(t *testing.T) {
+	// America/St_Johns fell back at 00:01 on 2009-11-01: local midnight came
+	// twice, first at 02:30Z (-02:30) and again at 03:30Z (-03:30). The day
+	// must start at the earlier midnight, the same instant new Date(y, m, d)
+	// picks in the browser, and so last 25 hours.
+	const hourMs = int64(time.Hour / time.Millisecond)
+	loc, err := time.LoadLocation("America/St_Johns")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	r, err := LocalDayRange("2009-11-01", "America/St_Johns")
+	if err != nil {
+		t.Fatalf("LocalDayRange: %v", err)
+	}
+	first := time.Date(2009, 11, 1, 2, 30, 0, 0, time.UTC)
+	repeated := time.Date(2009, 11, 1, 3, 30, 0, 0, time.UTC)
+	nextDay := time.Date(2009, 11, 2, 3, 30, 0, 0, time.UTC)
+	if r.From != first.UnixMilli() || r.To != nextDay.UnixMilli() {
+		t.Fatalf("range = [%s, %s), want [%s, %s)", time.UnixMilli(r.From).UTC(), time.UnixMilli(r.To).UTC(), first, nextDay)
+	}
+	if r.Span() != 25*hourMs {
+		t.Fatalf("span = %d hours, want 25", r.Span()/hourMs)
+	}
+	// The first 00:00 is included and the day ends at the next calendar
+	// midnight; the repeated 00:00 and the end instant follow the half-open rule.
+	if !r.Contains(first.UnixMilli()) || !r.Contains(repeated.UnixMilli()) {
+		t.Fatalf("repeated midnights must both fall inside: %+v", r)
+	}
+	if !r.Contains(r.To-1) || r.Contains(r.To) {
+		t.Fatalf("end boundary wrong: %+v", r)
+	}
+	start := time.UnixMilli(r.From).In(loc)
+	if got := start.Format(time.RFC3339); got != "2009-11-01T00:00:00-02:30" {
+		t.Fatalf("start = %s, want 2009-11-01T00:00:00-02:30", got)
+	}
+	prev, err := LocalDayRange("2009-10-31", "America/St_Johns")
+	if err != nil {
+		t.Fatalf("previous day: %v", err)
+	}
+	next, err := LocalDayRange("2009-11-02", "America/St_Johns")
+	if err != nil {
+		t.Fatalf("next day: %v", err)
+	}
+	if prev.To != r.From || r.To != next.From {
+		t.Fatalf("windows are not adjacent: prev.To=%d this.From=%d this.To=%d next.From=%d", prev.To, r.From, r.To, next.From)
+	}
+	joined, err := LocalDateRange("2009-10-31", "2009-11-01", "America/St_Johns")
+	if err != nil {
+		t.Fatalf("LocalDateRange: %v", err)
+	}
+	if joined.From != prev.From || joined.To != r.To || joined.Span() != 49*hourMs {
+		t.Fatalf("joined = %+v span %d hours, want 49", joined, joined.Span()/hourMs)
 	}
 }
 

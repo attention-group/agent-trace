@@ -66,8 +66,10 @@ func (r TimeRange) Span() int64 { return r.To - r.From }
 // instead of adding a fixed 24 hours, so days across month, year or
 // daylight-saving boundaries keep their real length (23 or 25 hours where the
 // offset changes). When a transition skips local midnight the day starts at
-// its first valid instant (for example 01:00); a date with no instant at all
-// in the location is an error.
+// its first valid instant (for example 01:00); when a fall-back repeats local
+// midnight the day starts at the earlier midnight, the same instant browsers
+// pick for new Date(y, m, d); a date with no instant at all in the location is
+// an error.
 func LocalDateRange(startDate, endDate, location string) (TimeRange, error) {
 	loc, err := loadLocation(location)
 	if err != nil {
@@ -148,23 +150,38 @@ func dayStart(day time.Time, loc *time.Location) (time.Time, error) {
 }
 
 // firstInstantOnOrAfter returns the earliest instant whose local calendar date
-// in loc is day or later. Local dates never move backwards as instants
-// advance, so a binary search over the UTC window finds the exact transition
-// even when local midnight is skipped (23 hour day) or repeated (25 hour day).
-// Offsets in the IANA database range from UTC-12 to UTC+14, so 16 hours on
-// either side of the anchor always brackets the answer.
+// in loc is day or later. It walks the UTC timeline one zone period at a
+// time using ZoneBounds: inside a period the offset is fixed, so the local
+// wall clock reaches midnight of day at day-offset, clamped to the start of
+// the period. The first period that reaches midnight gives the answer. This
+// stays correct when a fall-back repeats local midnight (local dates are then
+// not monotonic in UTC, which breaks a binary search): the earlier midnight
+// still comes first in UTC order. It also stays correct when a period starts
+// after midnight has already passed, such as a skipped midnight (23 hour day)
+// or a skipped date. Offsets in the IANA database range from UTC-12 to
+// UTC+14, so 16 hours on either side of the anchor always brackets the answer.
 func firstInstantOnOrAfter(day time.Time, loc *time.Location) time.Time {
-	lo := day.Add(-16 * time.Hour).Unix()
-	hi := day.Add(16 * time.Hour).Unix()
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if !localDate(time.Unix(mid, 0), loc).Before(day) {
-			hi = mid
-		} else {
-			lo = mid + 1
+	lo := day.Add(-16 * time.Hour)
+	hi := day.Add(16 * time.Hour)
+	for cur := lo; cur.Before(hi); {
+		_, offset := cur.In(loc).Zone()
+		_, end := cur.In(loc).ZoneBounds()
+		segEnd := hi
+		if !end.IsZero() && end.Before(segEnd) {
+			segEnd = end
 		}
+		// In [cur, segEnd) the wall clock reads t+offset, so the earliest
+		// instant of day in this period is day-offset, at least cur.
+		at := day.Add(-time.Duration(offset) * time.Second)
+		if at.Before(cur) {
+			at = cur
+		}
+		if at.Before(segEnd) {
+			return at.In(loc)
+		}
+		cur = segEnd
 	}
-	return time.Unix(lo, 0).In(loc)
+	return hi.In(loc)
 }
 
 // localDate reduces an instant to the UTC midnight of its calendar date in loc.
