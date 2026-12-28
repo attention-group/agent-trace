@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { isValidPoint, validPoints, usageSources, fmtSources, fmtSource } from "./src/usage.ts";
 import { inputSummary, statsCells, statsFromPoints, fmtMs } from "./src/stats.ts";
+import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta } from "./src/trend.ts";
 
 test("usage helpers count measured input, keep zero values and label missing unknown", () => {
   const points = [
@@ -207,5 +208,130 @@ test("usage view: mirror, missing input, zero input and compaction stay separate
   assert.match(stats, /输入峰值\s*120 Token/);
   assert.match(stats, /最近输入\s*0 Token/);
   assert.match(stats, /有效点数\s*2/);
+  assert.deepEqual(errors, []);
+});
+
+test("trend helpers compute observed deltas and compaction gaps", () => {
+  const point = (at, extra) => ({
+    sessionKey: "sk",
+    session: "s",
+    project: "p",
+    at,
+    turn: 1,
+    ...extra,
+  });
+  const trend = analyzeContextTrend([
+    point(1000, { input: 100 }),
+    point(2000, { input: 160 }),
+    point(3000, { compacted: true, source: "compaction" }),
+    point(4000, { input: 20 }),
+  ]);
+  assert.deepEqual(trend.metrics, { peak: 160, largestIncrease: 60, compactions: 1, validPoints: 3 });
+  assert.equal(trend.steps[0].delta, undefined);
+  assert.equal(trend.steps[1].delta, 60);
+  assert.equal(trend.steps[2].delta, undefined);
+  assert.equal(trend.steps[3].delta, -140);
+  assert.equal(trend.compactions[0].before, 160);
+  assert.equal(trend.compactions[0].after, 20);
+  assert.equal(trend.compactions[0].delta, -140);
+  assert.equal(trend.largestIncreaseAt?.at, 2000);
+  assert.equal(trend.peakAt?.at, 2000);
+  assert.equal(sameLocation(trend.compactions[0], trend.steps[2]), true);
+  assert.equal(signedDelta(-9100), "-9,100");
+  assert.equal(compactionDiff(undefined), "压缩前后观测差未知");
+});
+
+test("trend locations disambiguate observations sharing one timestamp", () => {
+  const point = (extra) => ({
+    sessionKey: "sk",
+    session: "s",
+    project: "p",
+    at: 1767225600000,
+    turn: 1,
+    ...extra,
+  });
+  const trend = analyzeContextTrend([
+    point({ input: 100, source: "token_usage_record" }),
+    point({ input: 160, source: "token_usage_record" }),
+    point({ compacted: true, source: "compaction" }),
+  ]);
+  assert.deepEqual(trend.metrics, { peak: 160, largestIncrease: 60, compactions: 1, validPoints: 2 });
+  assert.deepEqual(trend.largestIncreaseAt, { sessionKey: "sk", turn: 1, at: 1767225600000, index: 1 });
+  assert.equal(trend.compactions[0].sessionKey, "sk");
+  assert.equal(trend.compactions[0].turn, 1);
+  assert.equal(trend.compactions[0].at, 1767225600000);
+  assert.equal(trend.compactions[0].index, 2);
+  assert.equal(trend.compactions[0].before, 160);
+  assert.equal(trend.compactions[0].after, undefined);
+  assert.equal(trend.compactions[0].delta, undefined);
+  assert.equal(sameLocation(trend.largestIncreaseAt, trend.steps[0]), false);
+  assert.equal(sameLocation(trend.largestIncreaseAt, trend.steps[1]), true);
+  assert.equal(sameLocation(trend.compactions[0], trend.largestIncreaseAt), false);
+  assert.equal(sameLocation(trend.compactions[0], trend.steps[2]), true);
+});
+
+test("usage view: clicking growth and compaction locates the matching turn", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openSessions(t, [["rollout-example.jsonl", "demo/codex/rollout-example.jsonl"]]);
+  const grid = await openSession(p, "example-login");
+  assert.match(grid, /最大单次增长\s*\+2,600\s*第 1 轮/);
+  assert.match(grid, /压缩节点\s*1\s*第 2 轮/);
+
+  await p.getByLabel("定位最大单次增长").click();
+  assert.equal(await p.locator(".usage-chart button.located").count(), 1);
+  assert.match(await p.locator(".usage-note").innerText(), /已定位 · 第 1 轮[\s\S]*变化 \+2,600/);
+  await p.getByText("查看逐次记录", { exact: false }).click();
+  assert.equal(await p.locator(".review table tbody tr.located").count(), 1);
+  assert.match(await p.locator(".review table tbody tr.located").innerText(), /^\S+ \S+\s+1\s+6,800\s+\+2,600/);
+
+  await p.getByLabel("定位压缩节点").click();
+  assert.equal(await p.locator(".usage-chart button.located.compact").count(), 1);
+  const note = await p.locator(".usage-note").innerText();
+  assert.match(note, /已定位 · 第 2 轮/);
+  assert.match(note, /压缩前 12,500 → 压缩后 3,400 · 观测差 -9,100/);
+  assert.match(note, /不代表费用节省/);
+  const marker = await p.locator(".review table tbody td.marker").innerText();
+  assert.match(marker, /压缩前 12,500 → 压缩后 3,400 · 观测差 -9,100/);
+  assert.match(await p.locator(".review table tbody tr").first().innerText(), /\t4,200\t未知\t/);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: same-timestamp observations locate growth and compaction uniquely", { timeout: 45000 }, async (t) => {
+  const lines = [
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"same-ms","cwd":"/tmp/demo"}}`,
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","payload":{"turn_id":"turn-1"}}`,
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":100,"output_tokens":5}}}`,
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":160,"output_tokens":5}}}`,
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"compacted","payload":{}}`,
+  ];
+  const other = [
+    `{"timestamp":"2026-01-01T00:00:01.000Z","type":"session_meta","payload":{"id":"other","cwd":"/tmp/demo"}}`,
+    `{"timestamp":"2026-01-01T00:00:02.000Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":50}}}`,
+  ];
+  const { p, errors } = await openSessions(t, [
+    ["same-ms.jsonl", { lines }],
+    ["other.jsonl", { lines: other }],
+  ]);
+  const grid = await openSession(p, "same-ms");
+  assert.match(grid, /最大单次增长\s*\+60\s*第 1 轮/);
+  assert.match(grid, /压缩节点\s*1\s*第 1 轮/);
+  assert.equal(await p.locator(".usage-chart button").count(), 3);
+
+  await p.getByLabel("定位最大单次增长").click();
+  assert.equal(await p.locator(".usage-chart button.located").count(), 1);
+  assert.match(await p.locator(".usage-chart button.located").getAttribute("aria-label"), /输入 160 变化 \+60/);
+  assert.match(await p.locator(".usage-note").innerText(), /已定位 · 第 1 轮[\s\S]*输入 160/);
+
+  await p.getByLabel("定位压缩节点").click();
+  assert.equal(await p.locator(".usage-chart button.located").count(), 1);
+  assert.equal(await p.locator(".usage-chart button.located.compact").count(), 1);
+  assert.match(await p.locator(".usage-note").innerText(), /压缩事件/);
+
+  await p.getByLabel("定位最大单次增长").click();
+  assert.equal(await p.locator(".usage-chart button.located").count(), 1);
+  assert.match(await p.locator(".usage-chart button.located").getAttribute("aria-label"), /输入 160/);
+
+  await openSession(p, "other");
+  assert.equal(await p.locator(".usage-chart button.located").count(), 0);
+  assert.equal(await p.locator(".usage-note.located").count(), 0);
   assert.deepEqual(errors, []);
 });
