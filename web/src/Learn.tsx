@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { CalendarDays, CheckCircle2, Clock3, Globe2, Search } from "lucide-react";
 import {
   formatLocalDateTime,
+  localDateString,
   resolveRange,
   spanLabel,
   timezoneLabel,
@@ -26,15 +27,33 @@ function isActive(current: RangeChoice, option: RangeChoice): boolean {
 }
 
 export function Learn() {
-  const [now] = useState(() => new Date());
+  const [now, setNow] = useState(() => new Date());
   const [state, setState] = useState<LearnState>({ choice: { mode: "today" }, picked: [] });
   const [confirmed, setConfirmed] = useState<{ range: LearnRange; spanMs: number } | null>(null);
   const result = useMemo(() => resolveRange(state.choice, now), [state.choice, now]);
   const zone = useMemo(() => timezoneLabel(now), [now]);
 
+  // Re-read the local clock instead of trusting the value captured at mount.
+  // When the local calendar day has moved on, relative ranges must resolve
+  // against the new day, and anything confirmed or picked under the old day
+  // becomes stale; custom dates are kept as typed.
+  function refreshNow(): Date {
+    const current = new Date();
+    if (localDateString(current) === localDateString(now)) return current;
+    setNow(current);
+    setConfirmed(null);
+    setState((previous) =>
+      previous.choice.mode === "custom"
+        ? { choice: previous.choice, picked: [] }
+        : withRange(previous, previous.choice),
+    );
+    return current;
+  }
+
   // Any range change starts a new query context: the previous confirmation and
   // any future picked items belong to the old window and are cleared together.
   function change(choice: RangeChoice) {
+    refreshNow();
     setState((current) => withRange(current, choice));
     setConfirmed(null);
   }
@@ -48,6 +67,15 @@ export function Learn() {
     const base: RangeChoice =
       state.choice.mode === "custom" ? state.choice : { mode: "custom", start: "", end: "" };
     change({ ...base, ...patch });
+  }
+
+  // Confirming reads the clock again: the window may have crossed midnight
+  // while the page stayed open, so the confirmed range is resolved from the
+  // current local date rather than from the last rendered summary.
+  function confirm() {
+    const at = refreshNow();
+    const fresh = resolveRange(state.choice, at);
+    if (fresh.ok) setConfirmed({ range: fresh.range, spanMs: fresh.spanMs });
   }
 
   return (
@@ -139,7 +167,7 @@ export function Learn() {
               type="button"
               className="primary learn-query"
               disabled={!result.ok}
-              onClick={() => result.ok && setConfirmed({ range: result.range, spanMs: result.spanMs })}
+              onClick={confirm}
             >
               <Search size={15} />
               查询学习候选

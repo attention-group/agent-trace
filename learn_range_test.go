@@ -70,6 +70,109 @@ func TestLocalDayRangeUsesUnixMillisecondsInNamedZone(t *testing.T) {
 	}
 }
 
+func TestLocalDayRangeAcrossDSTAndMonthBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		date      string
+		location  string
+		hours     int64
+		startHour int
+	}{
+		{"Shanghai month end", "2026-01-31", "Asia/Shanghai", 24, 0},
+		{"New York spring forward", "2026-03-08", "America/New_York", 23, 0},
+		{"New York fall back", "2026-11-01", "America/New_York", 25, 0},
+		{"Santiago day before skipped midnight", "2026-09-05", "America/Santiago", 24, 0},
+		{"Santiago skipped midnight", "2026-09-06", "America/Santiago", 23, 1},
+	}
+	const hourMs = int64(time.Hour / time.Millisecond)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := LocalDayRange(c.date, c.location)
+			if err != nil {
+				t.Fatalf("LocalDayRange(%q, %q): %v", c.date, c.location, err)
+			}
+			if got := r.Span() / hourMs; got != c.hours {
+				t.Fatalf("span = %d hours, want %d (range %+v)", got, c.hours, r)
+			}
+			loc, err := time.LoadLocation(c.location)
+			if err != nil {
+				t.Fatalf("LoadLocation: %v", err)
+			}
+			start := time.UnixMilli(r.From).In(loc)
+			if start.Hour() != c.startHour || start.Minute() != 0 || start.Second() != 0 {
+				t.Fatalf("start = %s, want %02d:00 local", start.Format(time.RFC3339), c.startHour)
+			}
+			if start.Format("2006-01-02") != c.date {
+				t.Fatalf("start local date = %s, want %s", start.Format("2006-01-02"), c.date)
+			}
+			if !r.Contains(r.From) || !r.Contains(r.To-1) || r.Contains(r.To) {
+				t.Fatalf("boundary inclusion wrong: %+v", r)
+			}
+		})
+	}
+}
+
+func TestLocalDayRangesAreAdjacentAcrossTransitions(t *testing.T) {
+	pairs := []struct {
+		location string
+		days     [2]string
+		wantMs   int64
+	}{
+		{"America/Santiago", [2]string{"2026-09-05", "2026-09-06"}, 47 * 3_600_000},
+		{"America/New_York", [2]string{"2026-03-07", "2026-03-08"}, 47 * 3_600_000},
+		{"America/New_York", [2]string{"2026-10-31", "2026-11-01"}, 49 * 3_600_000},
+		{"Asia/Shanghai", [2]string{"2026-01-31", "2026-02-01"}, 48 * 3_600_000},
+	}
+	for _, p := range pairs {
+		t.Run(p.location+" "+p.days[0], func(t *testing.T) {
+			first, err := LocalDayRange(p.days[0], p.location)
+			if err != nil {
+				t.Fatalf("first day: %v", err)
+			}
+			second, err := LocalDayRange(p.days[1], p.location)
+			if err != nil {
+				t.Fatalf("second day: %v", err)
+			}
+			if first.To != second.From {
+				t.Fatalf("windows are not adjacent: first.To=%d second.From=%d", first.To, second.From)
+			}
+			// The shared boundary belongs to exactly one window.
+			if first.Contains(second.From) || !second.Contains(first.To) {
+				t.Fatalf("shared boundary counted wrong: first=%+v second=%+v", first, second)
+			}
+			joined, err := LocalDateRange(p.days[0], p.days[1], p.location)
+			if err != nil {
+				t.Fatalf("LocalDateRange: %v", err)
+			}
+			if joined.From != first.From || joined.To != second.To || joined.Span() != p.wantMs {
+				t.Fatalf("joined = %+v span %d, want [%d, %d) span %d", joined, joined.Span(), first.From, second.To, p.wantMs)
+			}
+		})
+	}
+}
+
+func TestLocalDateRangeRejectsSkippedDay(t *testing.T) {
+	// Samoa skipped 2011-12-30 entirely when it crossed the date line.
+	if _, err := LocalDayRange("2011-12-30", "Pacific/Apia"); !errors.Is(err, ErrLocalDateMissing) {
+		t.Fatalf("skipped day err = %v, want ErrLocalDateMissing", err)
+	}
+	if _, err := LocalDateRange("2011-12-29", "2011-12-30", "Pacific/Apia"); !errors.Is(err, ErrLocalDateMissing) {
+		t.Fatalf("range ending on skipped day err = %v, want ErrLocalDateMissing", err)
+	}
+	// The day before the skip still ends at the first instant after it.
+	day, err := LocalDayRange("2011-12-29", "Pacific/Apia")
+	if err != nil {
+		t.Fatalf("LocalDayRange: %v", err)
+	}
+	next, err := LocalDayRange("2011-12-31", "Pacific/Apia")
+	if err != nil {
+		t.Fatalf("LocalDayRange: %v", err)
+	}
+	if day.Span() != 24*3_600_000 || day.To != next.From {
+		t.Fatalf("2011-12-29 = %+v span %d, want 24h ending at %d", day, day.Span(), next.From)
+	}
+}
+
 func TestLocalDateRangeRejectsBadInputs(t *testing.T) {
 	cases := []struct {
 		name                 string

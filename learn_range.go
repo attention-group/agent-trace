@@ -24,6 +24,10 @@ var (
 	ErrRangeReversed = errors.New("time range end must be after start")
 	// ErrInvalidLocalDate reports a date that is not a real YYYY-MM-DD day.
 	ErrInvalidLocalDate = errors.New("invalid local date")
+	// ErrLocalDateMissing reports a real calendar date that has no instant in
+	// the requested zone, such as a day skipped when a zone crosses the date
+	// line.
+	ErrLocalDateMissing = errors.New("local date does not exist in time zone")
 	// ErrInvalidLocation reports a missing, local or unknown time zone name.
 	ErrInvalidLocation = errors.New("invalid time zone")
 )
@@ -56,28 +60,46 @@ func (r TimeRange) Contains(at int64) bool {
 func (r TimeRange) Span() int64 { return r.To - r.From }
 
 // LocalDateRange maps inclusive local calendar dates (YYYY-MM-DD) in an IANA
-// location to a half-open Unix millisecond window. It includes the first
-// instant of startDate and excludes the first instant of the day after
-// endDate. Midnight is derived from the local calendar instead of adding a
-// fixed 24 hours, so days across month, year or daylight-saving boundaries
-// keep their real length (23 or 25 hours where the offset changes).
+// location to a half-open Unix millisecond window. It starts at the first
+// instant of startDate in the location and ends at the first instant of the
+// calendar day after endDate. Midnight is derived from the local calendar
+// instead of adding a fixed 24 hours, so days across month, year or
+// daylight-saving boundaries keep their real length (23 or 25 hours where the
+// offset changes). When a transition skips local midnight the day starts at
+// its first valid instant (for example 01:00); a date with no instant at all
+// in the location is an error.
 func LocalDateRange(startDate, endDate, location string) (TimeRange, error) {
 	loc, err := loadLocation(location)
 	if err != nil {
 		return TimeRange{}, err
 	}
-	start, err := localMidnight(startDate, loc)
+	startDay, err := parseLocalDate(startDate)
 	if err != nil {
 		return TimeRange{}, err
 	}
-	end, err := localMidnight(endDate, loc)
+	endDay, err := parseLocalDate(endDate)
 	if err != nil {
 		return TimeRange{}, err
 	}
-	if end.Before(start) {
+	if endDay.Before(startDay) {
 		return TimeRange{}, fmt.Errorf("%w: end date %s is before start date %s", ErrRangeReversed, endDate, startDate)
 	}
-	next := time.Date(end.Year(), end.Month(), end.Day()+1, 0, 0, 0, 0, loc)
+	start, err := dayStart(startDay, loc)
+	if err != nil {
+		return TimeRange{}, fmt.Errorf("%s: %w", startDate, err)
+	}
+	if _, err := dayStart(endDay, loc); err != nil {
+		return TimeRange{}, fmt.Errorf("%s: %w", endDate, err)
+	}
+	// The next calendar day is computed on the date itself, never from a
+	// parsed timestamp: normalizing a skipped midnight would land on the
+	// previous day and collapse the window.
+	next, err := dayStart(endDay.AddDate(0, 0, 1), loc)
+	if err != nil {
+		// The day after endDate may be skipped as a whole (date-line
+		// crossings); the window still ends at the first instant after it.
+		next = firstInstantOnOrAfter(endDay.AddDate(0, 0, 1), loc)
+	}
 	r := TimeRange{From: start.UnixMilli(), To: next.UnixMilli()}
 	return r, r.Validate()
 }
@@ -101,14 +123,52 @@ func loadLocation(name string) (*time.Location, error) {
 	return loc, nil
 }
 
-// localMidnight parses a strict calendar date and returns local 00:00.
-func localMidnight(date string, loc *time.Location) (time.Time, error) {
+// parseLocalDate parses a strict YYYY-MM-DD date into a UTC calendar anchor
+// (00:00 UTC of that date). The anchor carries only year, month and day; all
+// zone arithmetic happens against the target location afterwards.
+func parseLocalDate(date string) (time.Time, error) {
 	if len(date) != len("2006-01-02") {
 		return time.Time{}, fmt.Errorf("%w: %q", ErrInvalidLocalDate, date)
 	}
-	t, err := time.ParseInLocation("2006-01-02", date, loc)
+	t, err := time.Parse("2006-01-02", date)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("%w: %q", ErrInvalidLocalDate, date)
 	}
 	return t, nil
+}
+
+// dayStart returns the first instant whose local date in loc is day. It fails
+// when the whole date is skipped in that zone.
+func dayStart(day time.Time, loc *time.Location) (time.Time, error) {
+	at := firstInstantOnOrAfter(day, loc)
+	if !localDate(at, loc).Equal(day) {
+		return time.Time{}, fmt.Errorf("%w: %s", ErrLocalDateMissing, day.Format("2006-01-02"))
+	}
+	return at, nil
+}
+
+// firstInstantOnOrAfter returns the earliest instant whose local calendar date
+// in loc is day or later. Local dates never move backwards as instants
+// advance, so a binary search over the UTC window finds the exact transition
+// even when local midnight is skipped (23 hour day) or repeated (25 hour day).
+// Offsets in the IANA database range from UTC-12 to UTC+14, so 16 hours on
+// either side of the anchor always brackets the answer.
+func firstInstantOnOrAfter(day time.Time, loc *time.Location) time.Time {
+	lo := day.Add(-16 * time.Hour).Unix()
+	hi := day.Add(16 * time.Hour).Unix()
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if !localDate(time.Unix(mid, 0), loc).Before(day) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return time.Unix(lo, 0).In(loc)
+}
+
+// localDate reduces an instant to the UTC midnight of its calendar date in loc.
+func localDate(at time.Time, loc *time.Location) time.Time {
+	y, m, d := at.In(loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }

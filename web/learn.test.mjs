@@ -95,6 +95,74 @@ test("custom and recent ranges resolve to half-open local midnights", () => {
   assert.equal(resolveRange({ mode: "recent", days: 0 }, today).ok, false);
 });
 
+test("learn page: crossing local midnight refreshes relative ranges and keeps custom dates", { timeout: 45000 }, async (t) => {
+  // 2026-01-31 20:00 in Asia/Shanghai.
+  const { p, errors } = await openLearn(t, new Date("2026-01-31T12:00:00Z"), "Asia/Shanghai");
+  const query = p.getByRole("button", { name: "查询学习候选" });
+
+  await p.getByRole("button", { name: "最近 7 天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-01-25 00:00" }).waitFor();
+  let summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-01-25 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-02-01 00:00/);
+  await query.click();
+  await p.locator(".learn-confirmed").waitFor();
+  assert.match(await p.locator(".learn-confirmed").innerText(), /2026-01-25 00:00 → 2026-02-01 00:00/);
+
+  // Same page, clock moves to 2026-02-01 00:01 without a reload.
+  await p.clock.setFixedTime(new Date("2026-01-31T16:01:00Z"));
+
+  await p.getByRole("button", { name: "最近 7 天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-01-26 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-01-26 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-02-02 00:00/);
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+
+  await p.getByRole("button", { name: "今天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-02-01 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-02-01 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-02-02 00:00/);
+  await query.click();
+  await p.locator(".learn-confirmed").waitFor();
+  assert.match(await p.locator(".learn-confirmed").innerText(), /2026-02-01 00:00 → 2026-02-02 00:00/);
+
+  // Custom dates survive midnight and are still confirmed as typed.
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-01-10");
+  await p.getByLabel("结束日期").fill("2026-01-12");
+  await query.click();
+  await p.locator(".learn-confirmed").filter({ hasText: "2026-01-13 00:00" }).waitFor();
+
+  await p.clock.setFixedTime(new Date("2026-02-01T16:05:00Z"));
+  assert.equal(await p.getByLabel("开始日期").inputValue(), "2026-01-10");
+  assert.equal(await p.getByLabel("结束日期").inputValue(), "2026-01-12");
+  await query.click();
+  await p.locator(".learn-confirmed").filter({ hasText: "2026-01-10 00:00 → 2026-01-13 00:00" }).waitFor();
+  assert.equal(await p.getByLabel("开始日期").inputValue(), "2026-01-10");
+  assert.equal(await p.getByLabel("结束日期").inputValue(), "2026-01-12");
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: Santiago skips local midnight and the day starts at 01:00", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openLearn(t, new Date("2026-09-06T12:00:00Z"), "America/Santiago");
+  // 2026-09-06 09:00 in America/Santiago.
+  let summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-09-06 01:00/);
+  assert.match(summary, /结束（不含）\s*2026-09-07 00:00/);
+  assert.match(summary, /窗口长度\s*23 小时/);
+
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-09-05");
+  await p.getByLabel("结束日期").fill("2026-09-05");
+  await p.locator(".learn-summary").filter({ hasText: "2026-09-05 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /结束（不含）\s*2026-09-06 01:00/);
+  assert.match(summary, /窗口长度\s*24 小时/);
+  assert.deepEqual(errors, []);
+});
+
 async function openLearn(t, time, timezoneId) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
   const url = "http://127.0.0.1:19531/learn.html";
