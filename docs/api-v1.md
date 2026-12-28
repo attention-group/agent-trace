@@ -48,7 +48,9 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 `GET /api/index/status` 的 `resumed` 和 `rebuilt` 分别是最近一次扫描从已校验游标恢复和已提交重建首批的文件数。若 `retryable` 为 true，后续批次可能尚未导入完。索引模式下补丁定位绑定来源、代次、偏移和内容，数字 id 仅用于请求当前差异，不用于排序。旧定位返回 409，请刷新当前会话再展开。
 
-分析模块通过 `registerAnalysisRoutes(mux, read)` 接收只读函数 `read(ctx, projectID, sessionKey)`，返回 `[]Call`、`[]sessionObservation` 和错误。两键都必须匹配。调用按时间及稳定键倒序，用量保留记录顺序。结果取自最近一次扫描发布的已提交快照，查询不触发扫描。未启用索引、初始化失败或尚未发布快照时返回 `errIndexUnavailable`，范围不匹配返回 `sql.ErrNoRows`。D05 统计接口由分析模块接入。
+重建首批提交失败时，当前进程保留上次已提交的调用和用量，隐藏失效的文件差异。重启后若无可恢复的内存快照，需等重试成功才能看到该来源。
+
+分析模块通过 `registerAnalysisRoutes(mux, read)` 接收只读函数 `read(ctx, projectID, sessionKey)`，返回 `[]Call`、`[]sessionObservation` 和错误。两键都必须匹配。调用按时间及稳定键倒序，用量保留记录顺序。结果取自最近一次扫描发布的已提交快照，查询不触发扫描。未启用索引、初始化失败、尚未发布快照或扫描中断且没有匹配记录时返回 `errIndexUnavailable`。完整扫描后范围不匹配才返回 `sql.ErrNoRows`。D05 统计接口由分析模块接入。
 
 ## 后续索引模式约定
 

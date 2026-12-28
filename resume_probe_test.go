@@ -10,12 +10,9 @@ import (
 )
 
 func TestD04Restart(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		name := "append"
-		if replace {
-			name = "same_length_replacement"
-		}
+	for _, name := range []string{"append", "append_after_resume", "same_length_replacement"} {
 		t.Run(name, func(t *testing.T) {
+			replace := name == "same_length_replacement"
 			dir := t.TempDir()
 			file := filepath.Join(dir, "fixture.jsonl")
 			dbpath := filepath.Join(t.TempDir(), "trace.db")
@@ -42,6 +39,15 @@ func TestD04Restart(t *testing.T) {
 			if err := first.index.db.Close(); err != nil {
 				t.Fatal(err)
 			}
+			var second *sessionReader
+			var after sessionSnapshot
+			if name == "append_after_resume" {
+				second, after = scan()
+				defer second.index.db.Close()
+				if second.indexStatus().Resumed != 1 || len(after.Calls) != 1 || !after.Calls[0].Pending {
+					t.Fatal("pending call was not restored before appending its result")
+				}
+			}
 			if replace {
 				changed := strings.Replace(start, "test-1", "test-2", 1)
 				if err := os.WriteFile(file, []byte(changed), 0600); err != nil {
@@ -60,11 +66,19 @@ func TestD04Restart(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			second, after := scan()
-			defer second.index.db.Close()
-			progress := second.indexStatus()
-			if (progress.Rebuilt == 1) != replace || (progress.Resumed == 1) == replace {
-				t.Fatalf("unexpected restart status: %+v", progress)
+			if second == nil {
+				second, after = scan()
+				defer second.index.db.Close()
+				progress := second.indexStatus()
+				if (progress.Rebuilt == 1) != replace || (progress.Resumed == 1) == replace {
+					t.Fatalf("unexpected restart status: %+v", progress)
+				}
+			} else {
+				var err error
+				after, err = second.snapshot(t.Context())
+				if err != nil || second.indexStatus().Retryable {
+					t.Fatalf("append after resume: %v %+v", err, second.indexStatus())
+				}
 			}
 			if len(after.Calls) != 1 {
 				t.Fatalf("unexpected call count %d", len(after.Calls))
@@ -82,7 +96,7 @@ func TestD04Restart(t *testing.T) {
 			} else {
 				var n int
 				err := second.index.db.QueryRow(`SELECT count(*) FROM tool_calls WHERE call_key=? AND status='success'`, snap.Calls[0].CallKey).Scan(&n)
-				if err != nil || n != 1 || c.Pending || c.CallKey != snap.Calls[0].CallKey {
+				if err != nil || n != 1 || c.Pending || c.CallKey != snap.Calls[0].CallKey || c.Turn != 1 || c.Duration == nil || *c.Duration != 1000 {
 					t.Fatalf("expected one completed call: %d, %v", n, err)
 				}
 			}
@@ -197,26 +211,45 @@ func TestD04ReplacementRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Force a cold read with the same database and a new session at the same path.
-	s = &sessionReader{dir: dir, index: s.index}
-	if err := os.WriteFile(path, []byte(strings.Replace(start, "test-1", "test-2", 1)), 0600); err != nil {
+	// Keep a warm reader and a cold reader on the same failed transaction.
+	// Grow the file too, so the reader must detect a changed prefix.
+	if err := os.WriteFile(path, []byte(strings.Replace(start, "test-1", "test-2", 1)+"bad\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	old := keysForSession("codex", "/private/project", "test-1")
+	cold := &sessionReader{dir: dir, index: s.index}
+	if _, err := cold.snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cold.readSession(t.Context(), old.ProjectID, old.SessionKey); !errors.Is(err, errIndexUnavailable) {
+		t.Errorf("cold failure should be retryable, got %v", err)
+	}
 	for n, expected := range []string{"test-1", "test-2"} {
-		if _, err := s.snapshot(t.Context()); err != nil {
+		snap, err := s.snapshot(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
-		if s.indexStatus().Retryable != (n == 0) {
-			t.Fatal("unexpected retry state")
+		status := s.indexStatus()
+		if status.Retryable != (n == 0) || status.Committed != 4 || status.Skipped != n || status.Rebuilt != n ||
+			len(snap.Calls) != 1 || snap.Calls[0].Session != expected {
+			t.Errorf("snapshot calls=%d, progress=%+v, want %s", len(snap.Calls), status, expected)
+		}
+		keys := keysForSession("codex", "/private/project", expected)
+		calls, _, err := s.readSession(t.Context(), keys.ProjectID, keys.SessionKey)
+		if err != nil || len(calls) != 1 || calls[0].Session != expected {
+			t.Errorf("published calls=%d, want %s: %v", len(calls), expected, err)
 		}
 		var count int
-		err := db.QueryRow(`SELECT count(*) FROM events JOIN import_cursors USING(source_id,generation) JOIN sessions USING(session_key) WHERE session_id=? AND generation=?`, expected, n).Scan(&count)
+		err = db.QueryRow(`SELECT count(*) FROM events JOIN import_cursors USING(source_id,generation) JOIN sessions USING(session_key) WHERE session_id=? AND generation=?`, expected, n).Scan(&count)
 		if err != nil || count != 4 {
 			t.Fatalf("expected 4 events for %s, got %d: %v", expected, count, err)
 		}
 		if _, err := db.Exec("UPDATE fault SET enabled=0"); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, _, err := s.readSession(t.Context(), old.ProjectID, old.SessionKey); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("old session still available after rebuild: %v", err)
 	}
 }
 

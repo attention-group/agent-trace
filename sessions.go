@@ -33,6 +33,7 @@ type rollout struct {
 	source                   string
 	prefix                   hash.Hash
 	rebuild                  bool
+	stale                    bool
 	resumed, rebuilt         bool
 	generation               int64
 	committed                int
@@ -154,15 +155,20 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 				c.sessionKeys = keys
 				c.CallKey = stableKey("call", keys.SessionKey, id)
 			}
+			call := *c
+			if file.stale {
+				// A rolled-back rebuild retains metadata, not a valid patch location.
+				call.Files = nil
+			}
 			k := c.CallKey
 			if i, ok := seen[k]; ok {
 				if result.Calls[i].Pending && !c.Pending {
-					result.Calls[i] = *c
+					result.Calls[i] = call
 				}
 				continue
 			}
 			seen[k] = len(result.Calls)
-			result.Calls = append(result.Calls, *c)
+			result.Calls = append(result.Calls, call)
 		}
 		return nil
 	})
@@ -201,7 +207,9 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 	if err != nil {
 		return nil, err
 	}
-	r := s.files[path]
+	previous := s.files[path]
+	r := previous
+	indexed := s.index != nil && s.index.db != nil
 	if r == nil || !os.SameFile(r.info, info) || info.Size() < r.info.Size() ||
 		(info.Size() == r.info.Size() && !info.ModTime().Equal(r.info.ModTime())) {
 		var generation int64
@@ -209,10 +217,14 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 			generation = r.generation + 1
 		}
 		r = &rollout{records: make(map[string]*Call), project: "未指定项目", generation: generation}
+	} else if indexed {
+		// A growing file may also be a replacement. Keep the previous
+		// generation available until the first new batch actually commits.
+		candidate := *previous
+		r = &candidate
 	}
-	r.resumed, r.rebuilt = false, false
+	r.resumed, r.rebuilt, r.stale = false, false, false
 	r.info = info
-	indexed := s.index != nil && s.index.db != nil
 	if r.offset == info.Size() && (!indexed || r.prefix != nil) {
 		return r, nil
 	}
@@ -224,6 +236,10 @@ func (s *sessionReader) read(ctx context.Context, path string) (*rollout, error)
 		r.source = stableKey("source", filepath.ToSlash(absolute))
 		err = s.ingest(ctx, r, r.source, f)
 		if err != nil {
+			if r.rebuild && previous != nil {
+				r = previous
+				r.resumed, r.rebuilt, r.stale = false, false, true
+			}
 			// The running hash may include the rolled-back batch.
 			r.prefix = nil
 			s.index.retryable = true

@@ -266,6 +266,27 @@ test(
     await view.first().click();
     assert.match(await preview.innerText(), /return test\?\.id/);
     assert.equal(errors.length, 1);
+    // A failed replacement keeps the committed session, but the displayed
+    // patch no longer describes the bytes on disk.
+    const db = new DatabaseSync(join(logs, "..", "index.db"));
+    const refresh = p.getByRole("button", { name: "刷新" });
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      await writeFile(path, original);
+      await refresh.click();
+      await p.getByText("导入中断，点击刷新重试").waitFor();
+      assert.equal(await p.getByText("会话时间线").count(), 1);
+      assert.equal(await p.locator(".usage-chart button").count(), 8);
+      assert.equal(await preview.count(), 0);
+      assert.equal(await view.count(), 0);
+    } finally {
+      db.close();
+    }
+    await refresh.click();
+    await p.getByText(/已重建 1 个文件/).waitFor();
+    await view.first().click();
+    assert.match(await preview.innerText(), /return user\?\.id/);
+    assert.equal(errors.length, 1);
   },
 );
 

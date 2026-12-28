@@ -54,6 +54,11 @@ func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey s
 	}
 	d := s.published[sessionKeys{ProjectID: projectID, SessionKey: sessionKey}]
 	if d == nil {
+		// A cold reader cannot recover old metadata from a replaced file.
+		// An incomplete scan cannot establish that a session is absent.
+		if s.index.retryable {
+			return nil, nil, errIndexUnavailable
+		}
 		return nil, nil, sql.ErrNoRows
 	}
 	calls := make([]Call, len(d.calls))
