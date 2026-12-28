@@ -163,6 +163,31 @@ test("learn page: Santiago skips local midnight and the day starts at 01:00", { 
   assert.deepEqual(errors, []);
 });
 
+test("learn page: repeated local midnight starts at the earlier midnight", { timeout: 45000 }, async (t) => {
+  // America/St_Johns fell back at 00:01 on 2009-11-01, so local midnight
+  // happens twice (02:30Z -02:30 and 03:30Z -03:30). The day must start at
+  // the earlier midnight and span 25 hours, matching Go's LocalDayRange.
+  const { p, errors } = await openLearn(t, new Date("2009-11-01T02:45:00Z"), "America/St_Johns");
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2009-11-01");
+  await p.getByLabel("结束日期").fill("2009-11-01");
+  await p.locator(".learn-summary").filter({ hasText: "2009-11-01 00:00" }).waitFor();
+  let summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2009-11-01 00:00/);
+  assert.match(summary, /结束（不含）\s*2009-11-02 00:00/);
+  assert.match(summary, /窗口长度\s*25 小时/);
+
+  // The previous day ends exactly where this one starts.
+  await p.getByLabel("开始日期").fill("2009-10-31");
+  await p.getByLabel("结束日期").fill("2009-10-31");
+  await p.locator(".learn-summary").filter({ hasText: "2009-10-31 00:00" }).waitFor();
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2009-10-31 00:00/);
+  assert.match(summary, /结束（不含）\s*2009-11-01 00:00/);
+  assert.match(summary, /窗口长度\s*24 小时/);
+  assert.deepEqual(errors, []);
+});
+
 async function openLearn(t, time, timezoneId) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
   const url = "http://127.0.0.1:19531/learn.html";
