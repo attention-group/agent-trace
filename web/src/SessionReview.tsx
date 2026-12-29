@@ -1,14 +1,11 @@
-import { useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
-import { type FileEdit, type Call, type Observation, time, date } from "./trace";
+import { type FileEdit, type Call, type Observation, type Snapshot, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources } from "./usage";
 import { SessionStatsCards } from "./SessionStats";
 import {
-  pointsVersion,
-  snapshotRefreshRevision,
   statsFromPoints,
   statsScopeLabel,
-  subscribeSnapshotRefresh,
   type SessionStats,
   type SessionStatsResponse,
 } from "./stats";
@@ -133,11 +130,11 @@ export function Files({ calls }: { calls: Call[] }) {
   );
 }
 
-type UsageQueryState =
-  | { key: string; version: string; status: "loading" }
-  | { key: string; version: string; status: "empty" }
-  | { key: string; version: string; status: "error" }
-  | { key: string; version: string; status: "ready"; data: SessionStatsResponse };
+type UsageQueryState = { snapshot: Snapshot; key: string; projectId: string } & (
+  | { status: "empty" }
+  | { status: "error" }
+  | { status: "ready"; data: SessionStatsResponse }
+);
 
 function rowsFromTrend(trend: ContextTrend): Observation[] {
   return trend.steps.map((step) => ({
@@ -401,73 +398,41 @@ function UsageShell({ scopeLabel, children }: { scopeLabel: string; children: Re
   );
 }
 
-export function UsageReview({ points = [], projectId: projectProp }: { points?: Observation[]; projectId?: string }) {
-  const trace = useContext(TraceContext) as { indexReady: boolean; sessionKey: string; projectId?: string };
-  const key = trace.sessionKey || points[0]?.sessionKey || "";
-  const projectId = projectProp || trace.projectId || points[0]?.projectId || "";
-  const useRemote = trace.indexReady && !!key;
-  // A refreshed snapshot keeps the same session but replaces its points, so
-  // key the query on the points content rather than the rebuilt array. Calls
-  // and their status can change without any point changing, so also follow
-  // successful snapshot refreshes.
-  const version = useMemo(() => pointsVersion(points), [points]);
-  const revision = useSyncExternalStore(subscribeSnapshotRefresh, snapshotRefreshRevision);
+export function UsageReview({ points, snapshot }: { points: Observation[]; snapshot: Snapshot }) {
+  const { indexReady, sessionKey: key, projectId } = useContext(TraceContext);
+  const useRemote = indexReady && !!key;
   const [attempt, setAttempt] = useState(0);
-  const [remote, setRemote] = useState<UsageQueryState>();
+  const [current, setCurrent] = useState<UsageQueryState>();
 
   useEffect(() => {
-    if (!useRemote) {
-      setRemote(undefined);
-      return;
-    }
+    setCurrent(undefined);
+    if (!useRemote) return;
     const controller = new AbortController();
-    let live = true;
-    setRemote((prev) => {
-      const keep =
-        prev && prev.key === key && prev.version === version && prev.status === "ready" ? prev : undefined;
-      return keep ?? { key, version, status: "loading" };
-    });
-    const failed = () => {
-      // A failed refetch must not leave the previous figures looking current:
-      // calls can change without any usage point changing, so the shown data
-      // would silently describe an older snapshot. Surface the error and retry.
-      setRemote({ key, version, status: "error" });
-    };
-    const params = new URLSearchParams();
-    if (projectId) params.set("projectId", projectId);
-    const query = params.toString();
-    const url = "/api/sessions/" + encodeURIComponent(key) + "/stats" + (query ? "?" + query : "");
-    // A refresh can update points and calls in separate renders; wait a tick
-    // so the view issues one stats query for the settled snapshot.
-    const timer = window.setTimeout(() => {
-      (async () => {
-        try {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!live || controller.signal.aborted) return;
-          if (response.status === 404) {
-            setRemote({ key, version, status: "empty" });
-            return;
-          }
-          if (!response.ok) {
-            failed();
-            return;
-          }
-          const data = (await response.json()) as SessionStatsResponse;
-          if (!live || controller.signal.aborted) return;
-          // Never let a late response addressed to another session replace this view.
-          if (data.sessionKey && data.sessionKey !== key) return;
-          setRemote({ key, version, status: "ready", data });
-        } catch {
-          if (live && !controller.signal.aborted) failed();
+    const { signal } = controller;
+    const scope = { snapshot, key, projectId };
+    const params = new URLSearchParams({ projectId });
+    async function loadStats() {
+      try {
+        const response = await fetch("/api/sessions/" + encodeURIComponent(key) + "/stats?" + params, { signal });
+        if (signal.aborted) return;
+        if (!response.ok) {
+          setCurrent({ ...scope, status: response.status === 404 ? "empty" : "error" });
+          return;
         }
-      })();
-    }, 30);
-    return () => {
-      live = false;
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [useRemote, key, projectId, version, revision, attempt]);
+        const data: SessionStatsResponse = await response.json();
+        if (signal.aborted) return;
+        if ((data.sessionKey && data.sessionKey !== key) || (data.projectId && data.projectId !== projectId)) {
+          setCurrent({ ...scope, status: "error" });
+          return;
+        }
+        setCurrent({ ...scope, status: "ready", data });
+      } catch {
+        if (!signal.aborted) setCurrent({ ...scope, status: "error" });
+      }
+    }
+    void loadStats();
+    return () => controller.abort();
+  }, [useRemote, key, projectId, snapshot, attempt]);
 
   if (!useRemote) {
     return (
@@ -480,8 +445,9 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
     );
   }
 
-  const current = remote && remote.key === key && remote.version === version ? remote : undefined;
-  if (!current || current.status === "loading") {
+  // The dashboard replaces its snapshot only after parsing a successful response.
+  // Even with identical usage points, a new snapshot may have different calls.
+  if (!current || current.snapshot !== snapshot || current.key !== key || current.projectId !== projectId) {
     return (
       <UsageShell scopeLabel={statsScopeLabel(undefined)}>
         <p role="status">正在加载会话统计…</p>

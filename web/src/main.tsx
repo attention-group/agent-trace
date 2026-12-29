@@ -255,6 +255,8 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
     const name = projects.get(key);
     return name && duplicates.has(name) ? name + " · " + key.slice(0, 6) : name;
   };
+  // Keep the scope explicit if its last session disappears during refresh.
+  const missingProject = project && !projects.has(project);
   const calls = all.filter((c) => !project || projectKey(c) === project);
   const groups = sessionGroups(
     calls,
@@ -331,7 +333,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
           <div className="flex">
             <label className="picker flex">
               <FolderGit2 size={17} />
-              {label(project) || "全部项目"}
+              {missingProject ? "所选项目暂无会话" : label(project) || "全部项目"}
               <ChevronDown size={14} />
               <select
                 aria-label="选择项目"
@@ -341,6 +343,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
                 }}
               >
                 <option value="">全部项目</option>
+                {missingProject && <option value={project}>所选项目暂无会话</option>}
                 {[...projects.keys()].map((p) => (
                   <option key={p} value={p}>{label(p)}</option>
                 ))}
@@ -529,7 +532,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
                   <TraceContext.Provider
                     value={{ indexReady: indexed, sessionKey: session, projectId: projectKey(selected.head) }}
                   >
-                    <UsageReview points={selected.points} />
+                    <UsageReview points={selected.points} snapshot={data} />
                   </TraceContext.Provider>
                   <FileReview calls={selected.calls} />
                 </div>

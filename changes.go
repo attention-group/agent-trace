@@ -243,7 +243,7 @@ func (s *sessionReader) readDiff(id int64, index int) (string, bool) {
 				return "", false
 			}
 			defer f.Close()
-			if r.source != "" && (r.prefix == nil || !r.matchesPrefix(f)) {
+			if r.source != "" && (r.stale || !r.matchesPrefix(f)) {
 				return "", false
 			}
 			loc := c.location

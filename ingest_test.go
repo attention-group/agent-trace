@@ -142,3 +142,29 @@ func TestImportReusedCallAfterReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestImportInvalidDurationDoesNotBlockCursor(t *testing.T) {
+	for _, input := range []string{
+		`{"secs":-1}`, `{"nanos":-1}`, `{"nanos":1000000000}`,
+		`{"secs":9223372036854776}`, `{"secs":9223372036854775,"nanos":807000000}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			dir := t.TempDir()
+			line := `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"x","status":"completed","duration":` + input + `}}}` + "\n"
+			data := start + line + strings.Repeat("{\"type\":\"message\"}\n", batchLines) +
+				`{"timestamp":"2025-01-02T00:00:04Z","type":"response_item","payload":{"type":"function_call","name":"read","call_id":"y"}}` + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "test.jsonl"), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := indexedReader(t, dir)
+			snap, err := s.snapshot(t.Context())
+			if err != nil || s.indexStatus().Retryable || len(snap.Calls) != 2 {
+				t.Fatalf("invalid duration blocked import: %v %+v", err, s.indexStatus())
+			}
+			c := snap.Calls[1]
+			if c.Duration != nil || c.OK == nil || *c.OK != 1 {
+				t.Fatalf("should retain success without a fabricated duration: %+v", c)
+			}
+		})
+	}
+}

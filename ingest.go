@@ -25,7 +25,6 @@ type indexedEvent struct {
 // Keep those changes private until SQLite has committed the whole batch.
 type importBatch struct {
 	rollout
-	digest       [sha256.Size]byte
 	nextID       int64
 	events       []indexedEvent
 	pointOffsets []int64
@@ -62,12 +61,21 @@ func (b *importBatch) parse(r *rollout, line []byte) bool {
 		b.pointOffsets = append(b.pointOffsets, b.offset)
 	}
 	row := indexedEvent{offset: b.offset, kind: e.Type}
-	if at, err := time.Parse(time.RFC3339Nano, e.Timestamp); err == nil {
-		ms := at.UnixMilli()
-		row.at = &ms
-	}
+	row.at = b.recordActivity(e.Timestamp)
 	b.events = append(b.events, row)
 	return true
+}
+
+// The session list uses event times, including completion of a long-running
+// call. Restore the same ordering when replaying the committed prefix.
+func (r *rollout) recordActivity(timestamp string) *int64 {
+	at, err := time.Parse(time.RFC3339Nano, timestamp)
+	if err != nil {
+		return nil
+	}
+	ms := at.UnixMilli()
+	r.lastActivity = max(r.lastActivity, ms)
+	return &ms
 }
 
 // On restart replay the committed prefix into private parser state. Publish
@@ -95,6 +103,7 @@ func (s *sessionReader) restorePrefix(ctx context.Context, r *rollout, source st
 				replay.skipped++
 			} else {
 				replay.committed++
+				replay.recordActivity(e.Timestamp)
 			}
 			if len(replay.history.points) > before {
 				replay.lastPointOffset = replay.offset
@@ -107,6 +116,7 @@ func (s *sessionReader) restorePrefix(ctx context.Context, r *rollout, source st
 		}
 		if replay.offset == end && bytes.Equal(replay.prefix.Sum(nil), want) {
 			if r.offset == 0 || r.offset != end || r.generation != generation {
+				copy(replay.digest[:], want)
 				replay.resumed = end > 0
 				*r, s.nextID = replay, nextID
 			}
@@ -121,14 +131,16 @@ func (s *sessionReader) restorePrefix(ctx context.Context, r *rollout, source st
 func (r *rollout) matchesPrefix(f io.ReaderAt) bool {
 	h := sha256.New()
 	n, err := io.Copy(h, io.NewSectionReader(f, 0, r.offset))
-	return err == nil && n == r.offset && bytes.Equal(h.Sum(nil), r.prefix.Sum(nil))
+	return err == nil && n == r.offset && bytes.Equal(h.Sum(nil), r.digest[:])
 }
 
 func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, f io.ReaderAt) error {
 	db := s.index.db
 	// A rewrite can grow the file too. Verify the committed bytes without
 	// parsing them again before treating the new suffix as an append.
-	if r.prefix != nil && !r.matchesPrefix(f) {
+	// A previous scan may have advanced the shared running hash before a
+	// later error prevented publishing that scan's new offset.
+	if r.prefix != nil && (!bytes.Equal(r.prefix.Sum(nil), r.digest[:]) || !r.matchesPrefix(f)) {
 		r.prefix = nil
 	}
 	if r.prefix == nil {
@@ -209,18 +221,12 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 	var session *string
 	if b.session != "" {
 		session = &keys.SessionKey
-		var latest int64
-		for _, row := range b.events {
-			if row.at != nil {
-				latest = max(latest, *row.at)
-			}
-		}
 		if _, err := tx.Exec(`INSERT INTO projects(project_id,name) VALUES (?,?) ON CONFLICT DO NOTHING`, keys.ProjectID, b.project); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO sessions(session_key,project_id,agent,session_id,last_activity_ms)
 			VALUES (?,?,'codex',?,?) ON CONFLICT(session_key) DO UPDATE SET
-			last_activity_ms=max(last_activity_ms,excluded.last_activity_ms)`, keys.SessionKey, keys.ProjectID, b.session, latest); err != nil {
+			last_activity_ms=max(last_activity_ms,excluded.last_activity_ms)`, keys.SessionKey, keys.ProjectID, b.session, b.lastActivity); err != nil {
 			return err
 		}
 	}
@@ -258,6 +264,28 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 	if _, err := tx.Exec(`INSERT INTO source_fingerprints(source_id,prefix_sha256) VALUES (?,?)
 		ON CONFLICT(source_id) DO UPDATE SET prefix_sha256=excluded.prefix_sha256`, source, b.digest[:]); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+// Keep the generation counter but invalidate the checkpoint. A file returning
+// at the same path must be imported again with a fresh generation.
+func retireSources(ctx context.Context, db *sql.DB, sources []string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, source := range sources {
+		if err := invalidateSource(tx, source); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM source_fingerprints WHERE source_id=?", source); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE import_cursors SET byte_offset=0 WHERE source_id=?", source); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

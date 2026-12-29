@@ -145,3 +145,32 @@ func TestSessionPage(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionOrderTracksCompletionOnRefreshAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "a.jsonl")
+	other := strings.NewReplacer("test-1", "test-2", "00:00:01", "00:00:30").Replace(start)
+	if err := os.WriteFile(log, []byte(start), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.jsonl"), []byte(other), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := indexedReader(t, dir)
+	first := func(r *sessionReader, want string) {
+		t.Helper()
+		if _, err := r.snapshot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.listing.rows) != 2 || r.listing.rows[0].Session != want {
+			t.Fatalf("want %s first, got %+v", want, r.listing.rows)
+		}
+	}
+	first(s, "test-2")
+	const done = `{"timestamp":"2025-01-02T00:01:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"Exit code: 0"}}` + "\n"
+	if err := os.WriteFile(log, []byte(start+done), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first(s, "test-1")
+	first(&sessionReader{dir: dir, index: s.index}, "test-1")
+}
