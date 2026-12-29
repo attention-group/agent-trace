@@ -70,6 +70,53 @@ export function pointsVersion(points: Observation[]): string {
     .join("|");
 }
 
+/**
+ * A successful snapshot reload can change calls or their status while every
+ * usage point stays identical. Watch the snapshot responses the shared mount
+ * point requests (GET /api/calls in legacy mode, GET /api/sessions/{id}/snapshot
+ * in index mode) so the usage view can refetch its whole-session stats without
+ * asking the shared mount point to pass an extra prop.
+ */
+const snapshotListeners = new Set<() => void>();
+let snapshotRevision = 0;
+let snapshotWatchInstalled = false;
+
+function snapshotPath(input: RequestInfo | URL): string {
+  const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  try {
+    return new URL(raw, "http://agent-trace.local").pathname;
+  } catch {
+    return raw;
+  }
+}
+
+function installSnapshotWatch() {
+  if (snapshotWatchInstalled || typeof window === "undefined" || typeof window.fetch !== "function") return;
+  snapshotWatchInstalled = true;
+  const original = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const response = await original(input, init);
+    if (!response.ok) return response;
+    const path = snapshotPath(input);
+    if (path !== "/api/calls" && !/^\/api\/sessions\/[^/]+\/snapshot$/.test(path)) return response;
+    snapshotRevision += 1;
+    for (const listener of [...snapshotListeners]) listener();
+    return response;
+  };
+}
+
+export function subscribeSnapshotRefresh(listener: () => void): () => void {
+  installSnapshotWatch();
+  snapshotListeners.add(listener);
+  return () => {
+    snapshotListeners.delete(listener);
+  };
+}
+
+export function snapshotRefreshRevision(): number {
+  return snapshotRevision;
+}
+
 export function statsScopeLabel(scope?: StatsScope): string {
   if (!scope) return "统计范围：整段会话";
   return `统计范围：整段会话 · ${scope.calls} 次调用 · ${scope.points} 个用量点`;

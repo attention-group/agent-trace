@@ -1,9 +1,17 @@
-import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources } from "./usage";
 import { SessionStatsCards } from "./SessionStats";
-import { pointsVersion, statsFromPoints, statsScopeLabel, type SessionStats, type SessionStatsResponse } from "./stats";
+import {
+  pointsVersion,
+  snapshotRefreshRevision,
+  statsFromPoints,
+  statsScopeLabel,
+  subscribeSnapshotRefresh,
+  type SessionStats,
+  type SessionStatsResponse,
+} from "./stats";
 import {
   analyzeContextTrend,
   compactionDiff,
@@ -399,8 +407,11 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
   const projectId = projectProp || trace.projectId || points[0]?.projectId || "";
   const useRemote = trace.indexReady && !!key;
   // A refreshed snapshot keeps the same session but replaces its points, so
-  // key the query on the points content rather than the rebuilt array.
+  // key the query on the points content rather than the rebuilt array. Calls
+  // and their status can change without any point changing, so also follow
+  // successful snapshot refreshes.
   const version = useMemo(() => pointsVersion(points), [points]);
+  const revision = useSyncExternalStore(subscribeSnapshotRefresh, snapshotRefreshRevision);
   const [attempt, setAttempt] = useState(0);
   const [remote, setRemote] = useState<UsageQueryState>();
 
@@ -411,37 +422,54 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
     }
     const controller = new AbortController();
     let live = true;
-    setRemote({ key, version, status: "loading" });
+    setRemote((prev) => {
+      const keep =
+        prev && prev.key === key && prev.version === version && prev.status === "ready" ? prev : undefined;
+      return keep ?? { key, version, status: "loading" };
+    });
+    const failed = () => {
+      // A refresh that cannot reach a usable index keeps the last rendered
+      // figures for this exact snapshot instead of replacing them with an error.
+      setRemote((prev) => {
+        if (prev && prev.key === key && prev.version === version && prev.status === "ready") return prev;
+        return { key, version, status: "error" };
+      });
+    };
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);
     const query = params.toString();
     const url = "/api/sessions/" + encodeURIComponent(key) + "/stats" + (query ? "?" + query : "");
-    (async () => {
-      try {
-        const response = await fetch(url, { signal: controller.signal });
-        if (!live || controller.signal.aborted) return;
-        if (response.status === 404) {
-          setRemote({ key, version, status: "empty" });
-          return;
+    // A refresh can update points and calls in separate renders; wait a tick
+    // so the view issues one stats query for the settled snapshot.
+    const timer = window.setTimeout(() => {
+      (async () => {
+        try {
+          const response = await fetch(url, { signal: controller.signal });
+          if (!live || controller.signal.aborted) return;
+          if (response.status === 404) {
+            setRemote({ key, version, status: "empty" });
+            return;
+          }
+          if (!response.ok) {
+            failed();
+            return;
+          }
+          const data = (await response.json()) as SessionStatsResponse;
+          if (!live || controller.signal.aborted) return;
+          // Never let a late response addressed to another session replace this view.
+          if (data.sessionKey && data.sessionKey !== key) return;
+          setRemote({ key, version, status: "ready", data });
+        } catch {
+          if (live && !controller.signal.aborted) failed();
         }
-        if (!response.ok) {
-          setRemote({ key, version, status: "error" });
-          return;
-        }
-        const data = (await response.json()) as SessionStatsResponse;
-        if (!live || controller.signal.aborted) return;
-        // Never let a late response addressed to another session replace this view.
-        if (data.sessionKey && data.sessionKey !== key) return;
-        setRemote({ key, version, status: "ready", data });
-      } catch {
-        if (live && !controller.signal.aborted) setRemote({ key, version, status: "error" });
-      }
-    })();
+      })();
+    }, 30);
     return () => {
       live = false;
+      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [useRemote, key, projectId, version, attempt]);
+  }, [useRemote, key, projectId, version, revision, attempt]);
 
   if (!useRemote) {
     return (

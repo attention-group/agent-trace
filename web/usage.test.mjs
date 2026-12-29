@@ -563,3 +563,68 @@ test("usage view: equal-length replacement keeps cards, scope and trend in one s
   assert.match(await p.locator(".usage-chart button").last().getAttribute("aria-label"), /输入 9,300 变化 \+5,900/);
   assert.deepEqual(errors, []);
 });
+
+test("usage view: refreshing call-only changes refetches stats and filters or paging do not", { timeout: 60000 }, async (t) => {
+  const statsRequests = [];
+  const base = Date.parse("2026-03-01T00:00:00.000Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  const lines = [
+    `{"timestamp":"${iso(base)}","type":"session_meta","payload":{"id":"call-stats","cwd":"/sample/stats"}}`,
+  ];
+  for (let i = 1; i <= 26; i++) {
+    lines.push(
+      `{"timestamp":"${iso(base + i * 2000)}","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"run-${i}","arguments":"{}"}}`,
+      `{"timestamp":"${iso(base + i * 2000 + 1000)}","type":"response_item","payload":{"type":"function_call_output","call_id":"run-${i}","output":"Exit code: 0\\n"}}`,
+    );
+  }
+  lines.push(
+    `{"timestamp":"${iso(base + 60000)}","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":32000,"last_token_usage":{"input_tokens":1000,"output_tokens":20},"total_token_usage":{"total_tokens":1020}}}}`,
+  );
+  const { p, errors, logs } = await openSessions(t, [["call-stats.jsonl", { lines }]], { index: true, port: 19535 });
+  p.on("request", (req) => {
+    if (req.url().includes("/stats")) statsRequests.push(req.url());
+  });
+  const grid = await openSession(p, "call-stats");
+  assert.match(grid, /最近输入\s*1,000/);
+  await p.locator(".session-stats").getByText("成功 26 · 失败 0 · 未知 0 · 未完成 0").waitFor();
+  assert.equal(statsRequests.length, 1);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 26 次调用 · 1 个用量点/);
+
+  // Filter and timeline paging stay local and must not refetch whole-session stats.
+  await p.getByRole("button", { name: "加载更多" }).click();
+  await p.getByLabel("按状态筛选").selectOption("成功");
+  await p.getByLabel("按工具筛选").selectOption("exec_command");
+  await delay(200);
+  assert.equal(statsRequests.length, 1);
+
+  const file = join(logs, "call-stats.jsonl");
+  await appendFile(
+    file,
+    `{"timestamp":"${iso(base + 70000)}","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"run-27","arguments":"{}"}}\n`,
+  );
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.locator(".session-stats").getByText("成功 26 · 失败 0 · 未知 0 · 未完成 1").waitFor();
+  assert.equal(statsRequests.length, 2);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 27 次调用 · 1 个用量点/);
+
+  // The second refresh keeps the call count but flips the new call to failed.
+  await appendFile(
+    file,
+    `{"timestamp":"${iso(base + 71000)}","type":"response_item","payload":{"type":"function_call_output","call_id":"run-27","output":"Exit code: 1\\n"}}\n`,
+  );
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.locator(".session-stats").getByText("成功 26 · 失败 1 · 未知 0 · 未完成 0").waitFor();
+  assert.equal(statsRequests.length, 3);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 27 次调用 · 1 个用量点/);
+  assert.match(await p.locator(".usage-grid").innerText(), /最近输入\s*1,000/);
+
+  await p.getByLabel("按状态筛选").selectOption("失败");
+  await delay(200);
+  assert.equal(await p.locator("section.table tbody tr").count(), 1);
+  assert.equal(statsRequests.length, 3);
+  await p.getByLabel("按状态筛选").selectOption("");
+  await p.getByLabel("按工具筛选").selectOption("exec_command");
+  await delay(200);
+  assert.equal(statsRequests.length, 3);
+  assert.deepEqual(errors, []);
+});
