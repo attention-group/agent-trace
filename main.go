@@ -123,6 +123,10 @@ func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader
 	})
 	if sessions != nil {
 		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
+		if sessions.index != nil {
+			mux.HandleFunc("GET /api/sessions", sessions.serveSessions)
+			mux.HandleFunc("GET /api/sessions/{id}/snapshot", sessions.serveSessionSnapshot)
+		}
 	}
 	mux.HandleFunc("GET /api/calls", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

@@ -49,6 +49,7 @@ async function openDashboard(t, args) {
   const errors = [];
   p.on("pageerror", (e) => errors.push(e.message));
   p.on("response", (r) => {
+    if (r.status() === 404 && r.url() === url + "api/sessions" && Array.isArray(args) && !args.includes("-index")) return;
     if (!r.ok()) errors.push([r.status(), r.url()]);
   });
   return { p, errors, url, logs };
@@ -159,7 +160,7 @@ test(
     await bar.getByText("跳过坏行 1 条").waitFor();
     await bar.getByText("待补全尾行 1 条").waitFor();
     const refresh = p.getByRole("button", { name: "刷新" });
-    await p.route("**/api/calls", (route) => route.abort(), { times: 1 });
+    await p.route("**/api/sessions", (route) => route.abort(), { times: 1 });
     await refresh.click();
     await p.getByRole("alert").filter({ hasText: "保留上次结果" }).waitFor();
     assert.match(await bar.innerText(), /已提交 1 条/);
@@ -191,20 +192,22 @@ test(
 );
 
 test(
-  "failed index hides its path and keeps the original timeline",
+  "failed index hides its path and offers retry without legacy fallback",
   { timeout: 45000 },
   async (t) => {
     const { p, errors, url, logs } = await openDashboard(t, (home, logs) => [
       "-sessions", logs, "-index", join(home, "private-missing-dir", "index.db"),
     ]);
     await copyFile("demo/codex/rollout-example.jsonl", join(logs, "fixture.jsonl"));
+    const paths = [];
+    p.on("request", (r) => paths.push(new URL(r.url()).pathname));
     await p.goto(url);
     await p.getByText("索引初始化失败", { exact: false }).waitFor();
     assert.doesNotMatch(await p.locator("body").innerText(), /private-missing-dir|index\.db/);
-    await p.getByRole("navigation").getByText("会话记录").click();
-    await p.getByRole("table").getByText("example-login").click();
-    await p.getByText("会话时间线").waitFor();
-    assert.deepEqual(errors, []);
+    await p.getByRole("button", { name: "重试" }).click();
+    await p.getByRole("alert").waitFor();
+    assert.deepEqual(errors, [[503, url + "api/sessions"], [503, url + "api/sessions"]]);
+    assert.ok(!paths.includes("/api/calls"));
   },
 );
 
@@ -318,3 +321,86 @@ test(
     assert.deepEqual(errors, []);
   },
 );
+
+test("session list retries 503 and reads only the selected session", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "fixture.db"),
+  ]);
+  await copyFile("demo/codex/rollout-example.jsonl", join(logs, "demo.jsonl"));
+  const paths = [];
+  p.on("request", (r) => paths.push(new URL(r.url()).pathname));
+  await p.route("**/api/sessions", (route) => route.fulfill({ status: 503, body: "unavailable" }), { times: 1 });
+  await p.goto(url);
+  await p.waitForLoadState("networkidle");
+  assert.ok(paths.includes("/api/sessions"));
+  await p.getByRole("button", { name: "重试" }).click();
+  await p.getByRole("table").getByText("example-login").click();
+  await p.getByText("会话时间线").waitFor();
+  assert.equal(await p.locator("section.table tbody tr").count(), 4);
+  assert.equal(paths.filter((path) => path === "/api/sessions").length, 2);
+  assert.ok(!paths.includes("/api/calls"));
+  assert.deepEqual(errors, [[503, url + "api/sessions"]]);
+});
+
+test("paging keeps equal timestamps distinct and switches between namesake projects", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  for (let i = 0; i < 52; i++) {
+    const cwd = i === 51 ? "/other/shop" : "/sample/shop";
+    const meta = { type: "session_meta", payload: { id: "row-" + i, cwd } };
+    const call = { type: "response_item", timestamp: "2026-01-01T00:00:00Z",
+      payload: { type: "function_call", name: "read", call_id: "shared" } };
+    await writeFile(join(logs, i + ".jsonl"), JSON.stringify(meta) + "\n" + JSON.stringify(call) + "\n");
+  }
+  const first = p.waitForResponse(url + "api/sessions");
+  await p.goto(url);
+  const { items } = await (await first).json();
+  const project = items.find((item) => item.session !== "row-51").projectId;
+  const picker = p.getByLabel("选择项目");
+  // Delay the real project response while the user reopens the session tab.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await p.route("**/api/sessions?projectId=" + project, async (route) => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const scoped = p.waitForResponse((r) => new URL(r.url()).searchParams.get("projectId") === project);
+  await picker.selectOption(project);
+  await p.getByRole("navigation").getByText("会话记录").click();
+  const rows = p.locator("tbody tr");
+  await p.getByText("正在加载…", { exact: true }).waitFor();
+  assert.equal(await rows.count(), 0);
+  release();
+  const more = p.getByRole("button", { name: "加载更多" });
+  await scoped;
+  for (const size of [25, 50, 51]) {
+    if (size > 25) await more.click();
+    await rows.nth(size - 1).waitFor();
+    assert.equal(await rows.count(), size);
+  }
+  const ids = await rows.locator("button").allTextContents();
+  assert.deepEqual(new Set(ids), new Set(Array.from({ length: 51 }, (_, i) => "row-" + i)));
+  assert.equal(await more.count(), 0);
+  // Let an older response arrive after switching back to the smaller project.
+  let finish, started;
+  const delayed = new Promise((resolve) => { finish = resolve; });
+  const pending = new Promise((resolve) => { started = resolve; });
+  await p.route("**/api/sessions", async (route) => {
+    const response = await route.fetch();
+    started();
+    await delayed;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await picker.selectOption("");
+  await pending;
+  const options = await picker.locator("option").evaluateAll((opts) => opts.map((o) => o.value));
+  await picker.selectOption(options.find((id) => id && id !== project));
+  await rows.getByText("row-51", { exact: true }).waitFor();
+  finish();
+  await p.waitForLoadState("networkidle");
+  assert.deepEqual(await rows.locator("button").allTextContents(), ["row-51"]);
+  assert.equal(await more.count(), 0);
+  assert.deepEqual(errors, []);
+});

@@ -10,7 +10,7 @@ const labels = {
   unavailable: "无法读取索引状态",
 };
 
-export const TraceContext = createContext({ indexReady: false, sessionKey: "" });
+export const TraceContext = createContext({ indexReady: false, sessionKey: "", projectId: "" });
 
 type Progress = { committed: number; skipped: number; partial: number; resumed: number; rebuilt: number };
 type Status = { label: keyof typeof labels; progress?: Progress };

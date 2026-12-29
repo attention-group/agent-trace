@@ -39,8 +39,8 @@ import {
   title,
   tools,
   type Call,
-  type Snapshot,
 } from "./trace";
+import { useDashboard } from "./useDashboard";
 import { Charts, Metrics } from "./Charts";
 import { IndexStatus, TraceContext, useIndexStatus } from "./IndexStatus";
 import "./style.css";
@@ -231,11 +231,10 @@ function Timeline({
   );
 }
 
-function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => void; busy: boolean; error: string }) {
+function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
+  const { refresh, busy, error, navigate, more } = dashboard;
+  const { snapshot: data, list, page, project, session, indexed } = dashboard.data!;
   const index = useIndexStatus(data);
-  const [page, setPage] = useState(0);
-  const [project, setProject] = useState("");
-  const [session, setSession] = useState("");
   const [tool, setTool] = useState("");
   const [info, setInfo] = useState(false);
   const [inspected, inspect] = useState<string | number>();
@@ -243,7 +242,9 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
   const local = data.source === "codex";
   const all = data.calls;
   const observations = data.context ?? [];
-  const projects = new Map([...all, ...observations].map((c) => [projectKey(c), c.project]));
+  const projects = list
+    ? new Map(Object.entries(list.projects))
+    : new Map([...all, ...observations].map((c) => [projectKey(c), c.project]));
   const names = new Set<string>();
   const duplicates = new Set<string>();
   for (const name of projects.values()) {
@@ -255,16 +256,19 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
     return name && duplicates.has(name) ? name + " · " + key.slice(0, 6) : name;
   };
   const calls = all.filter((c) => !project || projectKey(c) === project);
-  const sessions = sessionGroups(
+  const groups = sessionGroups(
     calls,
     observations.filter((p) => !project || projectKey(p) === project),
   );
-  const selected = sessions.find(({ head }) => sessionKey(head) === session);
+  const sessions = list
+    ? list.items.map((row) => ({ head: { ...row, agent: "codex" }, count: row.calls, failed: row.failures }))
+    : groups.map(({ head, calls }) => ({ head, count: calls.length, failed: failures(calls) }));
+  const selected = groups.find(({ head }) => sessionKey(head) === session);
   const active = selected?.calls || (tool ? calls.filter((c) => c.tool === tool) : calls);
   const current = all.find((c) => callKey(c) === inspected);
-  const go = (p: number, s = "", t = "") => {
-    setPage(p);
-    setSession(s);
+  const go = (p: number, s = "", t = "", scope = project) => {
+    const head = s && (sessions.find(({ head }) => sessionKey(head) === s)?.head ?? selected?.head);
+    navigate(p, scope, s, head ? projectKey(head) : "");
     setTool(t);
     setKeyword("");
     inspect(undefined);
@@ -333,8 +337,7 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
                 aria-label="选择项目"
                 value={project}
                 onChange={(e) => {
-                  setProject(e.target.value);
-                  go(page);
+                  go(page, "", "", e.target.value);
                 }}
               >
                 <option value="">全部项目</option>
@@ -359,7 +362,12 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
         </header>
         <div className="content">
           <IndexStatus state={index} />
-          {error && <div role="alert" className="index-status retry">刷新失败，保留上次结果。{error}</div>}
+          {error && (
+            <div role="alert" className="index-status retry">
+              {error}
+              <button disabled={busy} onClick={refresh}>重试</button>
+            </div>
+          )}
           <div className="between heading">
             <h1>
               {(selected || tool) && (
@@ -381,7 +389,9 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
           {data.truncated && (
             <p>本次仅加载数据库最近写入的 5,000 条调用。统计范围限于已加载记录。</p>
           )}
-          {!calls.length && (page !== 1 || !sessions.length) ? (
+          {indexed && busy && !calls.length && (!sessions.length || session) ? (
+            <section className="empty">正在加载…</section>
+          ) : !calls.length && (page !== 1 || !sessions.length) ? (
             <section className="empty">
               当前项目没有工具调用。
               {sessions.length ? "请前往会话记录查看上下文变化。" : "请检查数据源或选择其他项目。"}
@@ -407,7 +417,7 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
                 <label className="search flex">
                   <Search size={15} />
                   <input
-                    placeholder="搜索会话或项目"
+                    placeholder={list ? "搜索已加载的会话或项目" : "搜索会话或项目"}
                     value={keyword}
                     onChange={(e) => setKeyword(e.target.value)}
                   />
@@ -434,7 +444,7 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
                           .toLowerCase()
                           .includes(keyword.toLowerCase()),
                       )
-                      .map(({ head: c, calls: g }) => {
+                      .map(({ head: c, count, failed }) => {
                         return (
                           <tr key={sessionKey(c)} onClick={() => openSession(sessionKey(c))}>
                             <td>
@@ -445,8 +455,8 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
                             <td>
                               {date(c.at)} {time(c.at)}
                             </td>
-                            <td>{g.length}</td>
-                            <td>{failures(g)}</td>
+                            <td>{count}</td>
+                            <td>{failed}</td>
                             <td>
                               <ChevronRight size={15} />
                             </td>
@@ -456,6 +466,9 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
                   </tbody>
                 </table>
               </div>
+              {list?.nextCursor && (
+                <button className="more" disabled={busy} onClick={more}>加载更多</button>
+              )}
             </section>
           ) : page === 2 && !tool ? (
             <section className="table">
@@ -514,7 +527,7 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
               {local && selected && (
                 <div className="review" key={session}>
                   <TraceContext.Provider
-                    value={{ indexReady: index?.label === "ready" || index?.label === "retry", sessionKey: session }}
+                    value={{ indexReady: indexed, sessionKey: session, projectId: projectKey(selected.head) }}
                   >
                     <UsageReview points={selected.points} />
                   </TraceContext.Provider>
@@ -602,40 +615,15 @@ function Board({ data, refresh, busy, error }: { data: Snapshot; refresh: () => 
 }
 
 function App() {
-  const [data, setData] = useState<Snapshot>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function refresh() {
-    setBusy(true);
-    try {
-      const response = await fetch("/api/calls");
-      if (!response.ok) throw Error(await response.text());
-      const snap: Snapshot = await response.json();
-      snap.calls.sort((a, b) =>
-        b.at - a.at || (a.callKey && b.callKey ? b.callKey.localeCompare(a.callKey) : b.id - a.id),
-      );
-      setData(snap);
-      setError("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "无法连接本地服务");
-    } finally {
-      setBusy(false);
-    }
-  }
-  useEffect(() => {
-    void refresh();
-  }, []);
-  return data ? (
-    <Board data={data} refresh={refresh} busy={busy} error={error} />
-  ) : error ? (
-    <div className="empty">
-      {error}
-      <button className="more" onClick={refresh}>
-        重试
-      </button>
+  const dashboard = useDashboard();
+  if (dashboard.data) return <Board dashboard={dashboard} />;
+  return dashboard.error ? (
+    <div className="empty" role="alert">
+      {dashboard.error}
+      <button className="more" onClick={dashboard.refresh}>重试</button>
     </div>
   ) : (
-    <div className="empty">正在读取工具调用，首次扫描可能需要一些时间…</div>
+    <div className="empty">正在读取会话，首次扫描可能需要一些时间…</div>
   );
 }
 

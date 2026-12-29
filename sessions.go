@@ -27,6 +27,7 @@ type sessionReader struct {
 	files     map[string]*rollout
 	nextID    int64
 	published map[sessionKeys]*sessionData
+	listing   sessionListing
 }
 
 type rollout struct {
