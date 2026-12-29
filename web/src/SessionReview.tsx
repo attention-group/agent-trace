@@ -428,12 +428,10 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
       return keep ?? { key, version, status: "loading" };
     });
     const failed = () => {
-      // A refresh that cannot reach a usable index keeps the last rendered
-      // figures for this exact snapshot instead of replacing them with an error.
-      setRemote((prev) => {
-        if (prev && prev.key === key && prev.version === version && prev.status === "ready") return prev;
-        return { key, version, status: "error" };
-      });
+      // A failed refetch must not leave the previous figures looking current:
+      // calls can change without any usage point changing, so the shown data
+      // would silently describe an older snapshot. Surface the error and retry.
+      setRemote({ key, version, status: "error" });
     };
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);

@@ -628,3 +628,76 @@ test("usage view: refreshing call-only changes refetches stats and filters or pa
   assert.equal(statsRequests.length, 3);
   assert.deepEqual(errors, []);
 });
+
+test("usage view: failed refresh shows retry instead of stale stats", { timeout: 60000 }, async (t) => {
+  const base = Date.parse("2026-03-01T00:00:00.000Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  const lines = [
+    `{"timestamp":"${iso(base)}","type":"session_meta","payload":{"id":"stale-refresh","cwd":"/sample/stale"}}`,
+  ];
+  for (let i = 1; i <= 5; i++) {
+    lines.push(
+      `{"timestamp":"${iso(base + i * 2000)}","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"run-${i}","arguments":"{}"}}`,
+      `{"timestamp":"${iso(base + i * 2000 + 1000)}","type":"response_item","payload":{"type":"function_call_output","call_id":"run-${i}","output":"Exit code: 0\\n"}}`,
+    );
+  }
+  lines.push(
+    `{"timestamp":"${iso(base + 30000)}","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":32000,"last_token_usage":{"input_tokens":1000,"output_tokens":20},"total_token_usage":{"total_tokens":1020}}}}`,
+  );
+  const { p, errors, logs } = await openSessions(t, [["stale-refresh.jsonl", { lines }]], { index: true, port: 19536 });
+  const statsRequests = [];
+  p.on("request", (req) => {
+    if (req.url().includes("/stats")) statsRequests.push(req.url());
+  });
+  await openSession(p, "stale-refresh");
+  await p.locator(".session-stats").getByText("成功 5 · 失败 0 · 未知 0 · 未完成 0").waitFor();
+  assert.equal(statsRequests.length, 1);
+  assert.equal(await p.locator("section.table tbody tr").count(), 5);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 5 次调用 · 1 个用量点/);
+
+  const file = join(logs, "stale-refresh.jsonl");
+  await appendFile(
+    file,
+    `{"timestamp":"${iso(base + 40000)}","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"run-6","arguments":"{}"}}\n`,
+  );
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.locator(".session-stats").getByText("成功 5 · 失败 0 · 未知 0 · 未完成 1").waitFor();
+  assert.equal(statsRequests.length, 2);
+  assert.equal(await p.locator("section.table tbody tr").count(), 6);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 6 次调用 · 1 个用量点/);
+
+  // The next refresh flips run-6 to failed without touching usage points. Fail
+  // that stats request once: the pending figures must not stay on screen.
+  await appendFile(
+    file,
+    `{"timestamp":"${iso(base + 41000)}","type":"response_item","payload":{"type":"function_call_output","call_id":"run-6","output":"Exit code: 1\\n"}}\n`,
+  );
+  let failNext = true;
+  await p.route("**/api/sessions/*/stats*", async (route) => {
+    if (failNext) {
+      failNext = false;
+      await route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"unavailable"}' });
+    } else {
+      await route.continue();
+    }
+  });
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.getByRole("alert").waitFor();
+  assert.match(await p.getByRole("alert").innerText(), /无法加载会话统计/);
+  assert.equal(await p.locator(".session-stats").count(), 0);
+  assert.equal(statsRequests.length, 3);
+  // The timeline already shows the failed call while stats ask for a retry.
+  assert.equal(await p.locator("section.table tbody tr").count(), 6);
+  await p.getByLabel("按状态筛选").selectOption("失败");
+  assert.equal(await p.locator("section.table tbody tr").count(), 1);
+  await p.getByLabel("按状态筛选").selectOption("");
+
+  await p.getByRole("button", { name: "重试" }).click();
+  await p.locator(".session-stats").getByText("成功 5 · 失败 1 · 未知 0 · 未完成 0").waitFor();
+  assert.equal(await p.getByRole("alert").count(), 0);
+  assert.equal(statsRequests.length, 4);
+  assert.equal(await p.locator("section.table tbody tr").count(), 6);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 6 次调用 · 1 个用量点/);
+  assert.match(await p.locator(".usage-grid").innerText(), /最近输入\s*1,000/);
+  assert.deepEqual(errors, []);
+});
