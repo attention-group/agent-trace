@@ -111,10 +111,6 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 	})
 }
 
-func registerAnalysisRoutes(mux *http.ServeMux, read sessionQuery) {
-	// Analysis currently uses the context observations in /api/calls.
-}
-
 func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader) {
 	mux.HandleFunc("GET /api/index/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
