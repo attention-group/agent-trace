@@ -38,6 +38,7 @@ func (s *sessionReader) publish(snap sessionSnapshot) {
 		d := group(p.sessionKeys)
 		d.points = append(d.points, p)
 	}
+	s.listing = listSessions(s.published, snap.Skipped)
 }
 
 func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey string) ([]Call, []sessionObservation, error) {
