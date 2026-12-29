@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { isValidPoint, validPoints, usageSources, fmtSources, fmtSource } from "./src/usage.ts";
-import { inputSummary, statsCells, statsFromPoints, fmtMs } from "./src/stats.ts";
+import { inputSummary, statsCells, statsFromPoints, statsScopeLabel, fmtMs } from "./src/stats.ts";
 import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta } from "./src/trend.ts";
 
 test("usage helpers count measured input, keep zero values and label missing unknown", () => {
@@ -107,7 +107,12 @@ test("stats helpers keep measured zero separate from unknown", () => {
   assert.equal(fmtMs(1000), "1.00 s");
 });
 
-async function openSessions(t, files) {
+test("stats scope label names the whole-session range", () => {
+  assert.match(statsScopeLabel({ calls: 4, points: 8 }), /整段会话.*4 次调用.*8 个用量点/);
+  assert.match(statsScopeLabel(undefined), /整段会话/);
+});
+
+async function openSessions(t, files, { index = false, port = 19528 } = {}) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-usage-"));
   const logs = join(home, "sessions");
   await mkdir(logs);
@@ -115,8 +120,10 @@ async function openSessions(t, files) {
     if (source.lines) await writeFile(join(logs, name), source.lines.join("\n") + "\n");
     else await copyFile(source, join(logs, name));
   }
-  const url = "http://127.0.0.1:19528/";
-  const server = spawn("./bin/agent-trace", ["-port", "19528"], {
+  const url = `http://127.0.0.1:${port}/`;
+  const args = ["-port", String(port)];
+  if (index) args.push("-sessions", logs, "-index", join(home, "trace.db"));
+  const server = spawn("./bin/agent-trace", args, {
     stdio: "inherit",
     env: { ...process.env, HOME: home, CODEX_HOME: home },
   });
@@ -333,5 +340,130 @@ test("usage view: same-timestamp observations locate growth and compaction uniqu
   await openSession(p, "other");
   assert.equal(await p.locator(".usage-chart button.located").count(), 0);
   assert.equal(await p.locator(".usage-note.located").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+function sessionUsageLines(id, input, cached) {
+  return [
+    `{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"${id}","cwd":"/tmp/demo"}}`,
+    `{"timestamp":"2026-01-01T00:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-1"}}`,
+    `{"timestamp":"2026-01-01T00:00:01.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"echo hi"}}`,
+    `{"timestamp":"2026-01-01T00:00:01.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}`,
+    `{"timestamp":"2026-01-01T00:00:02.000Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":${input},"cached_input_tokens":${cached},"output_tokens":5}}}`,
+  ];
+}
+
+test("usage view: indexed endpoint feeds whole-session cards and scope", { timeout: 45000 }, async (t) => {
+  const requests = [];
+  const { p, errors } = await openSessions(t, [["rollout-example.jsonl", "demo/codex/rollout-example.jsonl"]], {
+    index: true,
+    port: 19529,
+  });
+  p.on("request", (req) => {
+    if (req.url().includes("/api/sessions/")) requests.push(req.url());
+  });
+  await openSession(p, "example-login");
+  await p.getByText("成功 3 · 失败 1 · 未知 0 · 未完成 0").waitFor();
+  assert.ok(requests.some((url) => url.includes("/api/sessions/") && url.includes("/stats")));
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /输入峰值\s*12,500 Token/);
+  assert.match(stats, /最近输入\s*3,900 Token/);
+  assert.match(stats, /压缩次数\s*1 次/);
+  assert.match(stats, /有效点数\s*7/);
+  assert.match(stats, /调用状态\s*成功 3 · 失败 1 · 未知 0 · 未完成 0/);
+  assert.match(stats, /有效耗时样本\s*2 项 · 平均 60\.00 s/);
+  assert.match(stats, /输出字节\s*26 字节/);
+  assert.match(stats, /费用\s*未知/);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 4 次调用 · 8 个用量点/);
+  const grid = await p.locator(".usage-grid").innerText();
+  assert.match(grid, /最近输入\s*3,900/);
+  assert.match(grid, /压缩节点\s*1/);
+  assert.match(grid, /有效点数\s*7/);
+  assert.match(grid, /用量来源\s*token_count/);
+  assert.equal(await p.locator(".usage-chart .compact").count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: switching sessions drops a delayed previous stats response", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openSessions(
+    t,
+    [
+      ["alpha.jsonl", { lines: sessionUsageLines("alpha", 111, 50) }],
+      ["beta.jsonl", { lines: sessionUsageLines("beta", 222, 80) }],
+    ],
+    { index: true, port: 19530 },
+  );
+  const seen = [];
+  let first = true;
+  await p.route("**/api/sessions/*/stats*", async (route) => {
+    seen.push(route.request().url());
+    if (first) {
+      first = false;
+      await delay(1200);
+    }
+    try {
+      await route.continue();
+    } catch {
+      // The page may have aborted the request after switching sessions.
+    }
+  });
+  await p.getByRole("navigation").getByText("会话记录").click();
+  await p.getByRole("table").getByText("alpha").click();
+  for (let i = 0; i < 60 && !seen.length; i++) await delay(50);
+  assert.ok(seen.length >= 1, "alpha stats request did not start");
+  await p.getByLabel("返回列表").click();
+  await p.getByRole("table").getByText("beta").click();
+  await p.locator(".session-stats").getByText("222 Token").first().waitFor();
+  await delay(1500);
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /输入峰值\s*222 Token/);
+  assert.doesNotMatch(stats, /111 Token/);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 1 次调用 · 1 个用量点/);
+  assert.match(stats, /有效耗时样本\s*1 项 · 平均 0 ms/);
+  assert.match(stats, /费用\s*未知/);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: stats failure shows retry and recovers without stale numbers", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openSessions(t, [["alpha.jsonl", { lines: sessionUsageLines("alpha", 111, 50) }]], {
+    index: true,
+    port: 19531,
+  });
+  let fail = true;
+  let calls = 0;
+  await p.route("**/api/sessions/*/stats*", async (route) => {
+    calls++;
+    if (fail) {
+      fail = false;
+      await route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"session index is not ready"}' });
+    } else {
+      await route.continue();
+    }
+  });
+  await p.getByRole("navigation").getByText("会话记录").click();
+  await p.getByRole("table").getByText("alpha").click();
+  await p.getByRole("alert").waitFor();
+  assert.match(await p.getByRole("alert").innerText(), /无法加载会话统计/);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话/);
+  assert.equal(await p.locator(".session-stats").count(), 0);
+  await p.getByRole("button", { name: "重试" }).click();
+  await p.locator(".session-stats").getByText("111 Token").first().waitFor();
+  assert.equal(calls, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: missing indexed session shows an explicit empty state", { timeout: 45000 }, async (t) => {
+  const { p, errors } = await openSessions(t, [["alpha.jsonl", { lines: sessionUsageLines("alpha", 111, 50) }]], {
+    index: true,
+    port: 19532,
+  });
+  await p.route("**/api/sessions/*/stats*", (route) =>
+    route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"session not found"}' }),
+  );
+  await p.getByRole("navigation").getByText("会话记录").click();
+  await p.getByRole("table").getByText("alpha").click();
+  await p.getByText("未找到该会话的统计记录。").waitFor();
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话/);
+  assert.equal(await p.locator(".session-stats").count(), 0);
   assert.deepEqual(errors, []);
 });

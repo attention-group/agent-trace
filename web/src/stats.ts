@@ -1,4 +1,5 @@
 import type { Observation } from "./trace";
+import type { ContextTrend } from "./trend";
 
 /** Aggregate response of GET /api/sessions/{id}/stats (D02 local shape, wired in D05). */
 export type CallCounts = {
@@ -32,6 +33,23 @@ export type SessionStats = {
 };
 
 export type StatsCell = { label: string; value: string };
+
+/** Coverage of the single-session stats response: always the whole session. */
+export type StatsScope = { calls: number; points: number };
+
+export type SessionStatsResponse = SessionStats & {
+  sessionKey?: string;
+  projectId?: string;
+  scope?: StatsScope;
+  trend?: ContextTrend;
+  observations?: Observation[];
+  sources?: string[];
+};
+
+export function statsScopeLabel(scope?: StatsScope): string {
+  if (!scope) return "统计范围：整段会话";
+  return `统计范围：整段会话 · ${scope.calls} 次调用 · ${scope.points} 个用量点`;
+}
 
 export function inputSummary(points: Observation[]): InputStats {
   let peak: number | null = null;

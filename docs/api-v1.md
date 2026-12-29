@@ -52,12 +52,29 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 分析模块通过 `registerAnalysisRoutes(mux, read)` 接收只读函数 `read(ctx, projectID, sessionKey)`，返回 `[]Call`、`[]sessionObservation` 和错误。两键都必须匹配。调用按时间及稳定键倒序，用量保留记录顺序。结果取自最近一次扫描发布的已提交快照，查询不触发扫描。未启用索引、初始化失败、尚未发布快照或扫描中断且没有匹配记录时返回 `errIndexUnavailable`。完整扫描后范围不匹配才返回 `sql.ErrNoRows`。D05 统计接口由分析模块接入。
 
+## D05 会话统计与趋势
+
+`GET /api/sessions/{id}/stats` 通过 D04 的只读入口只读取单个会话：路径 `id` 为 `sessionKey`，查询参数 `projectId` 为必填的项目键，两键共同限定范围。缺少 `projectId` 返回 400；会话不存在或项目不匹配返回 404；索引未启用、未就绪或导入中断返回 503；响应不包含路径或底层错误。`Cache-Control: no-store` 并保持本地访问保护。
+
+响应顶层直接包含 D02 的整段会话统计字段：`calls`、`duration`、`input`、`outputBytes`、`cost`；缺失量为 `null`，实测零保留 `0`，`cost` 暂无定价来源保持 `null`。缓存输入不叠加到 `input`。
+
+同时返回：
+
+- `sessionKey`、`projectId`：定位到的会话。
+- `scope`：`{calls, points}`，表示整段会话纳入统计的调用数和用量观测数；与调用分页或筛选无关。
+- `trend`：D03 趋势结果，基于同一会话的全部观测，位置使用 `sessionKey`、`turn`、`at`、`index`。
+- `observations`：该会话的用量观测元数据（不含原始问答或输出正文），供逐次记录表展示。
+- `sources`：有效输入观测的来源标签，按首次出现顺序。
+
+`?include=stats` 只返回统计字段与 `scope`，省略 `trend`、`observations` 和 `sources`。
+
+页面在索引就绪时监听当前 `sessionKey` 请求该接口：旧请求通过取消和会话键核对丢弃，切换会话时不显示上一会话的数字；加载中、404 空态、5xx 重试分别展示，并标出统计范围。旧模式保留基于已加载快照的本地用量面板。
+
 ## 后续索引模式约定
 
 以下接口尚未启用。旧模式查询新会话列表返回 404，服务故障返回 5xx。时间采用 Unix 毫秒，范围为左闭右开，页面按本地时间显示。状态区分成功、失败、未知、未完成。缺失量为 null，实测零保留 0。
 
 - `GET /api/sessions` 按 projectId 过滤，按最近活动时间和 sessionKey 倒序。`GET /api/sessions/{id}/calls` 按开始时间和 callKey 倒序，支持 tool、status 和 callKey。两者返回 `{items, nextCursor}`，limit 默认 25、上限 100，末页游标为 null。游标绑定筛选范围，数据变化时可要求刷新。
-- `GET /api/sessions/{id}/stats` 按整段会话统计，不依赖当前页。会话路径中的 id 使用 sessionKey。
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
 - `GET /api/learning/candidates` 按需建立临时索引。`POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。

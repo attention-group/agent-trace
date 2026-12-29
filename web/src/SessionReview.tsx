@@ -1,10 +1,18 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources } from "./usage";
 import { SessionStatsCards } from "./SessionStats";
-import { statsFromPoints } from "./stats";
-import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta, type TrendLocation } from "./trend";
+import { statsFromPoints, statsScopeLabel, type SessionStats, type SessionStatsResponse } from "./stats";
+import {
+  analyzeContextTrend,
+  compactionDiff,
+  sameLocation,
+  signedDelta,
+  type ContextTrend,
+  type TrendLocation,
+} from "./trend";
+import { TraceContext } from "./IndexStatus";
 import "./review.css";
 
 const fmt = (n?: number) => (n == null ? "—" : n.toLocaleString("en-US"));
@@ -117,8 +125,37 @@ export function Files({ calls }: { calls: Call[] }) {
   );
 }
 
-export function UsageReview({ points }: { points: Observation[] }) {
-  const trend = analyzeContextTrend(points);
+type UsageQueryState =
+  | { key: string; status: "loading" }
+  | { key: string; status: "empty" }
+  | { key: string; status: "error" }
+  | { key: string; status: "ready"; data: SessionStatsResponse };
+
+function rowsFromTrend(trend: ContextTrend): Observation[] {
+  return trend.steps.map((step) => ({
+    ...(step.sessionKey ? { sessionKey: step.sessionKey } : {}),
+    session: "",
+    project: "",
+    at: step.at,
+    turn: step.turn,
+    ...(step.input != null ? { input: step.input } : {}),
+    ...(step.compacted ? { compacted: true } : {}),
+  }));
+}
+
+function UsageDetails({
+  points,
+  trend,
+  stats,
+  scopeLabel,
+  sources: sourceList,
+}: {
+  points: Observation[];
+  trend: ContextTrend;
+  stats: SessionStats;
+  scopeLabel: string;
+  sources?: string[];
+}) {
   const { peak, largestIncrease, compactions, validPoints } = trend.metrics;
   const rows = points.map((p, i) => ({ ...p, delta: trend.steps[i]?.delta }));
   let latestIndex = -1;
@@ -137,7 +174,7 @@ export function UsageReview({ points }: { points: Observation[] }) {
     setLocated(undefined);
     setHover(undefined);
   }, [scope]);
-  const sources = usageSources(points);
+  const sources = sourceList ?? usageSources(points);
   const locatedIndex = located
     ? rows.findIndex((_, i) => sameLocation(trend.steps[i], located))
     : -1;
@@ -163,6 +200,9 @@ export function UsageReview({ points }: { points: Observation[] }) {
           </h2>
           <small>按请求顺序 · Token</small>
         </div>
+        <p className="usage-scope" role="status">
+          {scopeLabel}
+        </p>
         <div className="usage-grid">
           <div>
             最近输入<strong>{latest ? fmt(latest.input) : "未知"}</strong>
@@ -330,8 +370,139 @@ export function UsageReview({ points }: { points: Observation[] }) {
           </details>
         )}
       </section>
-      <SessionStatsCards stats={statsFromPoints(points)} />
+      <SessionStatsCards stats={stats} />
     </>
+  );
+}
+
+function UsageShell({ scopeLabel, children }: { scopeLabel: string; children: ReactNode }) {
+  return (
+    <section className="review-box">
+      <div className="between">
+        <h2 className="flex">
+          <Activity size={17} />
+          上下文变化
+        </h2>
+        <small>按请求顺序 · Token</small>
+      </div>
+      <p className="usage-scope" role="status">
+        {scopeLabel}
+      </p>
+      {children}
+    </section>
+  );
+}
+
+export function UsageReview({ points = [], projectId: projectProp }: { points?: Observation[]; projectId?: string }) {
+  const trace = useContext(TraceContext) as { indexReady: boolean; sessionKey: string; projectId?: string };
+  const key = trace.sessionKey || points[0]?.sessionKey || "";
+  const projectId = projectProp || trace.projectId || points[0]?.projectId || "";
+  const useRemote = trace.indexReady && !!key;
+  const [attempt, setAttempt] = useState(0);
+  const [remote, setRemote] = useState<UsageQueryState>();
+
+  useEffect(() => {
+    if (!useRemote) {
+      setRemote(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    let live = true;
+    setRemote({ key, status: "loading" });
+    const params = new URLSearchParams();
+    if (projectId) params.set("projectId", projectId);
+    const query = params.toString();
+    const url = "/api/sessions/" + encodeURIComponent(key) + "/stats" + (query ? "?" + query : "");
+    (async () => {
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!live || controller.signal.aborted) return;
+        if (response.status === 404) {
+          setRemote({ key, status: "empty" });
+          return;
+        }
+        if (!response.ok) {
+          setRemote({ key, status: "error" });
+          return;
+        }
+        const data = (await response.json()) as SessionStatsResponse;
+        if (!live || controller.signal.aborted) return;
+        // Never let a late response addressed to another session replace this view.
+        if (data.sessionKey && data.sessionKey !== key) return;
+        setRemote({ key, status: "ready", data });
+      } catch {
+        if (live && !controller.signal.aborted) setRemote({ key, status: "error" });
+      }
+    })();
+    return () => {
+      live = false;
+      controller.abort();
+    };
+  }, [useRemote, key, projectId, attempt]);
+
+  if (!useRemote) {
+    return (
+      <UsageDetails
+        points={points}
+        trend={analyzeContextTrend(points)}
+        stats={statsFromPoints(points)}
+        scopeLabel="统计范围：整段会话 · 不随分页变化"
+      />
+    );
+  }
+
+  const current = remote && remote.key === key ? remote : undefined;
+  if (!current || current.status === "loading") {
+    return (
+      <UsageShell scopeLabel={statsScopeLabel(undefined)}>
+        <p role="status">正在加载会话统计…</p>
+      </UsageShell>
+    );
+  }
+  if (current.status === "empty") {
+    return (
+      <UsageShell scopeLabel={statsScopeLabel(undefined)}>
+        <p role="status">未找到该会话的统计记录。</p>
+        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          刷新
+        </button>
+      </UsageShell>
+    );
+  }
+  if (current.status === "error") {
+    return (
+      <UsageShell scopeLabel={statsScopeLabel(undefined)}>
+        <p role="alert">无法加载会话统计，请检查索引状态后重试。</p>
+        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          重试
+        </button>
+      </UsageShell>
+    );
+  }
+
+  const data = current.data;
+  const trend = data.trend ?? analyzeContextTrend(data.observations ?? []);
+  const fallbackPoints = data.observations?.length ? data.observations : rowsFromTrend(trend);
+  const propMatches =
+    points.length === trend.steps.length &&
+    points.length > 0 &&
+    (!points[0].sessionKey || points[0].sessionKey === key);
+  const viewPoints = propMatches ? points : fallbackPoints;
+  const stats: SessionStats = {
+    calls: data.calls,
+    duration: data.duration,
+    input: data.input,
+    outputBytes: data.outputBytes,
+    cost: data.cost,
+  };
+  return (
+    <UsageDetails
+      points={viewPoints}
+      trend={trend}
+      stats={stats}
+      scopeLabel={statsScopeLabel(data.scope)}
+      sources={data.sources ?? usageSources(viewPoints)}
+    />
   );
 }
 
