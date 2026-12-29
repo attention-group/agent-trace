@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, appendFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { isValidPoint, validPoints, usageSources, fmtSources, fmtSource } from "./src/usage.ts";
-import { inputSummary, statsCells, statsFromPoints, statsScopeLabel, fmtMs } from "./src/stats.ts";
+import { inputSummary, pointsVersion, statsCells, statsFromPoints, statsScopeLabel, fmtMs } from "./src/stats.ts";
 import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta } from "./src/trend.ts";
 
 test("usage helpers count measured input, keep zero values and label missing unknown", () => {
@@ -107,6 +107,18 @@ test("stats helpers keep measured zero separate from unknown", () => {
   assert.equal(fmtMs(1000), "1.00 s");
 });
 
+test("pointsVersion tracks point content instead of array identity", () => {
+  const base = [{ sessionKey: "k", projectId: "p", at: 1, turn: 1, input: 120 }];
+  assert.equal(pointsVersion(base), pointsVersion([{ ...base[0] }]));
+  assert.notEqual(
+    pointsVersion(base),
+    pointsVersion([...base, { sessionKey: "k", projectId: "p", at: 2, turn: 1, input: 180 }]),
+  );
+  assert.notEqual(pointsVersion(base), pointsVersion([{ ...base[0], input: 130 }]));
+  assert.notEqual(pointsVersion(base), pointsVersion([{ ...base[0], compacted: true }]));
+  assert.equal(pointsVersion([]), "");
+});
+
 test("stats scope label names the whole-session range", () => {
   assert.match(statsScopeLabel({ calls: 4, points: 8 }), /整段会话.*4 次调用.*8 个用量点/);
   assert.match(statsScopeLabel(undefined), /整段会话/);
@@ -156,7 +168,7 @@ async function openSessions(t, files, { index = false, port = 19528 } = {}) {
   const errors = [];
   p.on("pageerror", (e) => errors.push(e.message));
   await p.goto(url);
-  return { p, errors };
+  return { p, errors, logs };
 }
 
 async function openSession(p, name) {
@@ -465,5 +477,89 @@ test("usage view: missing indexed session shows an explicit empty state", { time
   await p.getByText("未找到该会话的统计记录。").waitFor();
   assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话/);
   assert.equal(await p.locator(".session-stats").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: refreshing the same session refetches cards, scope and trend", { timeout: 45000 }, async (t) => {
+  const statsRequests = [];
+  const { p, errors, logs } = await openSessions(
+    t,
+    [["rollout-example.jsonl", "demo/codex/rollout-example.jsonl"]],
+    { index: true, port: 19533 },
+  );
+  p.on("request", (req) => {
+    if (req.url().includes("/stats")) statsRequests.push(req.url());
+  });
+  await openSession(p, "example-login");
+  await p.locator(".session-stats").getByText("12,500 Token").first().waitFor();
+  assert.equal(statsRequests.length, 1);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 4 次调用 · 8 个用量点/);
+
+  const file = join(logs, "rollout-example.jsonl");
+  await appendFile(
+    file,
+    `{"timestamp":"2026-02-10T02:18:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":32000,"last_token_usage":{"input_tokens":18000,"output_tokens":200,"cached_input_tokens":12000},"total_token_usage":{"total_tokens":69560}}}}\n`,
+  );
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.locator(".session-stats").getByText("18,000 Token").first().waitFor();
+  assert.equal(statsRequests.length, 2);
+
+  const grid = await p.locator(".usage-grid").innerText();
+  assert.match(grid, /最近输入\s*18,000/);
+  assert.match(grid, /输入峰值\s*18,000/);
+  assert.match(grid, /压缩节点\s*1/);
+  assert.match(grid, /有效点数\s*8/);
+  assert.match(grid, /最大单次增长\s*\+14,100/);
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /输入峰值\s*18,000 Token/);
+  assert.match(stats, /最近输入\s*18,000 Token/);
+  assert.match(stats, /有效点数\s*8/);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 4 次调用 · 9 个用量点/);
+  assert.equal(await p.locator(".usage-chart button").count(), 9);
+
+  await p.getByText("查看逐次记录", { exact: false }).click();
+  await p.getByLabel("定位最大单次增长").click();
+  await p.locator(".usage-note.located").waitFor();
+  await delay(300);
+  assert.equal(statsRequests.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: equal-length replacement keeps cards, scope and trend in one snapshot", { timeout: 45000 }, async (t) => {
+  const statsRequests = [];
+  const { p, errors, logs } = await openSessions(
+    t,
+    [["rollout-example.jsonl", "demo/codex/rollout-example.jsonl"]],
+    { index: true, port: 19534 },
+  );
+  p.on("request", (req) => {
+    if (req.url().includes("/stats")) statsRequests.push(req.url());
+  });
+  await openSession(p, "example-login");
+  await p.locator(".session-stats").getByText("3,900 Token").first().waitFor();
+  assert.equal(statsRequests.length, 1);
+  assert.match(await p.locator(".usage-grid").innerText(), /最大单次增长\s*\+2,600/);
+
+  const file = join(logs, "rollout-example.jsonl");
+  const original = await readFile(file, "utf8");
+  const replaced = original.replace('"input_tokens":3900', '"input_tokens":9300').replace('"total_tokens":51560', '"total_tokens":58560');
+  assert.equal(Buffer.byteLength(replaced), Buffer.byteLength(original));
+  await writeFile(file, replaced);
+
+  await p.getByRole("button", { name: "刷新" }).click();
+  await p.locator(".session-stats").getByText("9,300 Token").first().waitFor();
+  assert.equal(statsRequests.length, 2);
+
+  const grid = await p.locator(".usage-grid").innerText();
+  assert.match(grid, /最近输入\s*9,300/);
+  assert.match(grid, /输入峰值\s*12,500/);
+  assert.match(grid, /最大单次增长\s*\+5,900/);
+  const stats = await p.locator(".session-stats").innerText();
+  assert.match(stats, /最近输入\s*9,300 Token/);
+  assert.match(stats, /输入峰值\s*12,500 Token/);
+  assert.doesNotMatch(stats, /3,900 Token/);
+  assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 4 次调用 · 8 个用量点/);
+  assert.equal(await p.locator(".usage-chart button").count(), 8);
+  assert.match(await p.locator(".usage-chart button").last().getAttribute("aria-label"), /输入 9,300 变化 \+5,900/);
   assert.deepEqual(errors, []);
 });

@@ -51,7 +51,7 @@ func TestSessionStatsEndpointExampleLogin(t *testing.T) {
 	projectID := snap.Context[0].ProjectID
 	h := handler(addr, nil, reader)
 
-	// The session key alone identifies the session; projectId is optional.
+	// projectId is required; the session key alone does not scope the lookup.
 	got := decodeStats(t, getStats(t, h, addr, "/api/sessions/"+key+"/stats?projectId="+projectID))
 	if got.SessionKey != key || got.ProjectID != projectID {
 		t.Fatalf("unexpected identity: %+v", got)

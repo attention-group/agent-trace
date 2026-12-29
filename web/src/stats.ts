@@ -46,6 +46,30 @@ export type SessionStatsResponse = SessionStats & {
   sources?: string[];
 };
 
+/**
+ * Content fingerprint of the loaded session's usage points. The prop array is
+ * rebuilt on every render, so compare what it actually contains: a refreshed
+ * snapshot changes the fingerprint even when its point count stays the same.
+ */
+export function pointsVersion(points: Observation[]): string {
+  return points
+    .map((p) =>
+      [
+        p.sessionKey ?? "",
+        p.projectId ?? "",
+        p.at,
+        p.turn,
+        p.input ?? "",
+        p.cached ?? "",
+        p.output ?? "",
+        p.window ?? "",
+        p.compacted ? 1 : 0,
+        p.source ?? "",
+      ].join(":"),
+    )
+    .join("|");
+}
+
 export function statsScopeLabel(scope?: StatsScope): string {
   if (!scope) return "统计范围：整段会话";
   return `统计范围：整段会话 · ${scope.calls} 次调用 · ${scope.points} 个用量点`;

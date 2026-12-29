@@ -1,9 +1,9 @@
-import { useContext, useEffect, useState, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources } from "./usage";
 import { SessionStatsCards } from "./SessionStats";
-import { statsFromPoints, statsScopeLabel, type SessionStats, type SessionStatsResponse } from "./stats";
+import { pointsVersion, statsFromPoints, statsScopeLabel, type SessionStats, type SessionStatsResponse } from "./stats";
 import {
   analyzeContextTrend,
   compactionDiff,
@@ -126,10 +126,10 @@ export function Files({ calls }: { calls: Call[] }) {
 }
 
 type UsageQueryState =
-  | { key: string; status: "loading" }
-  | { key: string; status: "empty" }
-  | { key: string; status: "error" }
-  | { key: string; status: "ready"; data: SessionStatsResponse };
+  | { key: string; version: string; status: "loading" }
+  | { key: string; version: string; status: "empty" }
+  | { key: string; version: string; status: "error" }
+  | { key: string; version: string; status: "ready"; data: SessionStatsResponse };
 
 function rowsFromTrend(trend: ContextTrend): Observation[] {
   return trend.steps.map((step) => ({
@@ -398,6 +398,9 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
   const key = trace.sessionKey || points[0]?.sessionKey || "";
   const projectId = projectProp || trace.projectId || points[0]?.projectId || "";
   const useRemote = trace.indexReady && !!key;
+  // A refreshed snapshot keeps the same session but replaces its points, so
+  // key the query on the points content rather than the rebuilt array.
+  const version = useMemo(() => pointsVersion(points), [points]);
   const [attempt, setAttempt] = useState(0);
   const [remote, setRemote] = useState<UsageQueryState>();
 
@@ -408,7 +411,7 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
     }
     const controller = new AbortController();
     let live = true;
-    setRemote({ key, status: "loading" });
+    setRemote({ key, version, status: "loading" });
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);
     const query = params.toString();
@@ -418,27 +421,27 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
         const response = await fetch(url, { signal: controller.signal });
         if (!live || controller.signal.aborted) return;
         if (response.status === 404) {
-          setRemote({ key, status: "empty" });
+          setRemote({ key, version, status: "empty" });
           return;
         }
         if (!response.ok) {
-          setRemote({ key, status: "error" });
+          setRemote({ key, version, status: "error" });
           return;
         }
         const data = (await response.json()) as SessionStatsResponse;
         if (!live || controller.signal.aborted) return;
         // Never let a late response addressed to another session replace this view.
         if (data.sessionKey && data.sessionKey !== key) return;
-        setRemote({ key, status: "ready", data });
+        setRemote({ key, version, status: "ready", data });
       } catch {
-        if (live && !controller.signal.aborted) setRemote({ key, status: "error" });
+        if (live && !controller.signal.aborted) setRemote({ key, version, status: "error" });
       }
     })();
     return () => {
       live = false;
       controller.abort();
     };
-  }, [useRemote, key, projectId, attempt]);
+  }, [useRemote, key, projectId, version, attempt]);
 
   if (!useRemote) {
     return (
@@ -451,7 +454,7 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
     );
   }
 
-  const current = remote && remote.key === key ? remote : undefined;
+  const current = remote && remote.key === key && remote.version === version ? remote : undefined;
   if (!current || current.status === "loading") {
     return (
       <UsageShell scopeLabel={statsScopeLabel(undefined)}>
@@ -482,12 +485,9 @@ export function UsageReview({ points = [], projectId: projectProp }: { points?: 
 
   const data = current.data;
   const trend = data.trend ?? analyzeContextTrend(data.observations ?? []);
-  const fallbackPoints = data.observations?.length ? data.observations : rowsFromTrend(trend);
-  const propMatches =
-    points.length === trend.steps.length &&
-    points.length > 0 &&
-    (!points[0].sessionKey || points[0].sessionKey === key);
-  const viewPoints = propMatches ? points : fallbackPoints;
+  // Always take rows from the same response as stats and trend; never pair a
+  // freshly refreshed snapshot with figures from an older stats response.
+  const viewPoints = data.observations?.length ? data.observations : rowsFromTrend(trend);
   const stats: SessionStats = {
     calls: data.calls,
     duration: data.duration,
