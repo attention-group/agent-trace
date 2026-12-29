@@ -369,8 +369,10 @@ test("paging keeps equal timestamps distinct and switches between namesake proje
   const scoped = p.waitForResponse((r) => new URL(r.url()).searchParams.get("projectId") === project);
   await picker.selectOption(project);
   await p.getByRole("navigation").getByText("会话记录").click();
-  release();
   const rows = p.locator("tbody tr");
+  await p.getByText("正在加载…", { exact: true }).waitFor();
+  assert.equal(await rows.count(), 0);
+  release();
   const more = p.getByRole("button", { name: "加载更多" });
   await scoped;
   for (const size of [25, 50, 51]) {
@@ -381,9 +383,24 @@ test("paging keeps equal timestamps distinct and switches between namesake proje
   const ids = await rows.locator("button").allTextContents();
   assert.deepEqual(new Set(ids), new Set(Array.from({ length: 51 }, (_, i) => "row-" + i)));
   assert.equal(await more.count(), 0);
+  // Let an older response arrive after switching back to the smaller project.
+  let finish, started;
+  const delayed = new Promise((resolve) => { finish = resolve; });
+  const pending = new Promise((resolve) => { started = resolve; });
+  await p.route("**/api/sessions", async (route) => {
+    const response = await route.fetch();
+    started();
+    await delayed;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await picker.selectOption("");
+  await pending;
   const options = await picker.locator("option").evaluateAll((opts) => opts.map((o) => o.value));
   await picker.selectOption(options.find((id) => id && id !== project));
   await rows.getByText("row-51", { exact: true }).waitFor();
-  assert.equal(await rows.count(), 1);
+  finish();
+  await p.waitForLoadState("networkidle");
+  assert.deepEqual(await rows.locator("button").allTextContents(), ["row-51"]);
+  assert.equal(await more.count(), 0);
   assert.deepEqual(errors, []);
 });

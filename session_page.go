@@ -81,37 +81,43 @@ func (s *sessionReader) serveSessions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	project, cursor := q.Get("projectId"), q.Get("cursor")
-	if cursor == "" {
-		select {
-		case <-s.index.done:
-		case <-r.Context().Done():
-			return
-		}
-		if s.index.err != nil {
-			http.Error(w, "索引初始化失败，请检查索引版本和目录权限。", 503)
-			return
-		}
-		if _, err := s.snapshot(r.Context()); err != nil {
-			http.Error(w, "无法读取会话目录。", 503)
-			return
-		}
+	select {
+	case <-s.index.done:
+	case <-r.Context().Done():
+		return
 	}
-	s.mu.Lock()
-	list := s.listing
-	s.mu.Unlock()
+	if s.index.err != nil {
+		http.Error(w, "索引初始化失败，请检查索引版本和目录权限。", 503)
+		return
+	}
 	offset := 0
+	var version, check string
 	if cursor != "" {
 		raw, rest, _ := strings.Cut(cursor, ".")
-		version, check, _ := strings.Cut(rest, ".")
+		version, check, _ = strings.Cut(rest, ".")
 		offset, err = strconv.Atoi(raw)
 		if err != nil || offset <= 0 || check != stableKey("sessions", project, raw, version) {
 			http.Error(w, "invalid cursor", 400)
 			return
 		}
-		if version != list.version {
-			http.Error(w, "session list changed", 409)
+	}
+	// A continuation can be the first request after a restart. Rebuild the
+	// missing snapshot once, but never rescan just to load another page.
+	s.mu.Lock()
+	list := s.listing
+	s.mu.Unlock()
+	if cursor == "" || list.version == "" {
+		if _, err := s.snapshot(r.Context()); err != nil {
+			http.Error(w, "无法读取会话目录。", 503)
 			return
 		}
+		s.mu.Lock()
+		list = s.listing
+		s.mu.Unlock()
+	}
+	if cursor != "" && version != list.version {
+		http.Error(w, "session list changed", 409)
+		return
 	}
 	items := make([]sessionSummary, 0, size)
 	var next *string

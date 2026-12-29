@@ -42,12 +42,29 @@ func TestSessionPage(t *testing.T) {
 			t.Fatalf("legacy got %d", got)
 		}
 	})
-	t.Run("initialization failed", func(t *testing.T) {
+	t.Run("index failure takes precedence over stale cursor", func(t *testing.T) {
+		page := get(handler(host, nil, indexedReader(t, dir)), "")
+		var first struct{ NextCursor string }
+		if err := json.Unmarshal(page.Body.Bytes(), &first); err != nil || first.NextCursor == "" {
+			t.Fatalf("missing first page cursor: %v", err)
+		}
+		query := "cursor=" + url.QueryEscape(first.NextCursor)
 		idx := startIndex(filepath.Join(t.TempDir(), "invalid.jsonl"))
 		<-idx.done
-		w := get(handler(host, nil, &sessionReader{dir: dir, index: idx}), "")
-		if w.Code != 503 || strings.Contains(w.Body.String(), "invalid.jsonl") {
-			t.Fatalf("expected sanitized 503, got %d", w.Code)
+		failed := handler(host, nil, &sessionReader{dir: dir, index: idx})
+		for _, q := range []string{"", query} {
+			w := get(failed, q)
+			if w.Code != 503 || strings.Contains(w.Body.String(), "invalid.jsonl") {
+				t.Errorf("expected sanitized 503 with cursor=%t, got %d", q != "", w.Code)
+			}
+		}
+		restarted := handler(host, nil, indexedReader(t, dir))
+		if w := get(restarted, query); w.Code != 200 {
+			t.Errorf("unchanged list after restart got %d", w.Code)
+		}
+		changed := handler(host, nil, indexedReader(t, t.TempDir()))
+		if w := get(changed, query); w.Code != 409 {
+			t.Errorf("changed list after restart got %d", w.Code)
 		}
 	})
 	t.Run("pages without prior calls", func(t *testing.T) {
