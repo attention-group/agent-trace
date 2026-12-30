@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -185,6 +185,125 @@ test("learn page: repeated local midnight starts at the earlier midnight", { tim
   assert.match(summary, /开始（含）\s*2009-10-31 00:00/);
   assert.match(summary, /结束（不含）\s*2009-11-01 00:00/);
   assert.match(summary, /窗口长度\s*24 小时/);
+  assert.deepEqual(errors, []);
+});
+
+
+function rolloutLines(sessionId, cwd, messages) {
+  const lines = [
+    JSON.stringify({ timestamp: messages[0].at, type: "session_meta", payload: { id: sessionId, cwd } }),
+  ];
+  let turnId = "";
+  let turn = 0;
+  for (const message of messages) {
+    if (message.turn !== turn) {
+      turn = message.turn;
+      turnId = `${sessionId}-t${turn}`;
+      lines.push(JSON.stringify({ timestamp: message.at, type: "turn_context", payload: { turn_id: turnId, cwd } }));
+    }
+    lines.push(
+      JSON.stringify({
+        timestamp: message.at,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: message.role,
+          content: [{ type: message.role === "user" ? "input_text" : "output_text", text: message.text }],
+        },
+      }),
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function openLearnWithFiles(t, time, timezoneId, files, port = "19532") {
+  const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
+  const logs = join(home, "sessions");
+  await mkdir(logs, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(join(logs, name), content);
+  }
+  const url = `http://127.0.0.1:${port}/learn.html`;
+  const server = spawn("./bin/agent-trace", ["-sessions", logs, "-port", port], {
+    stdio: "inherit",
+    env: { ...process.env, HOME: home, CODEX_HOME: home },
+  });
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      const done = once(server, "exit");
+      server.kill();
+      await done;
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  let ready = false;
+  for (let n = 0; n < 60; n++) {
+    if (server.exitCode !== null) break;
+    if (
+      await fetch(url)
+        .then((r) => r.ok)
+        .catch(() => false)
+    ) {
+      ready = true;
+      break;
+    }
+    await delay(150);
+  }
+  assert.ok(ready, "sessions server did not start");
+  const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
+  t.after(() => browser.close());
+  const context = await browser.newContext({
+    viewport: { width: 1366, height: 900 },
+    timezoneId,
+    locale: "zh-CN",
+  });
+  const p = await context.newPage();
+  p.setDefaultTimeout(8000);
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  const requests = [];
+  p.on("request", (r) => {
+    if (r.url().includes("/api/learning/candidates")) requests.push(r.url());
+  });
+  await p.clock.setFixedTime(time);
+  await p.goto(url);
+  return { p, errors, requests, logs };
+}
+
+test("learn page: confirmed range lists candidates only after the query", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-01T10:00:00Z", role: "user", text: "how does the login test work?", turn: 1 },
+      { at: "2026-03-01T10:05:00Z", role: "assistant", text: "check the null guard first", turn: 1 },
+    ]),
+  };
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-01T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  assert.equal(requests.length, 0, "opening the page must not build the learning index");
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-01");
+  await p.getByLabel("结束日期").fill("2026-03-01");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").waitFor();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /from=\d+&to=\d+/);
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  const row = await p.locator(".learn-candidate").innerText();
+  assert.match(row, /shop/);
+  assert.match(row, /2026-03-01 18:00 → 2026-03-01 18:05/);
+  assert.match(row, /2 个片段/);
+  const body = await p.locator("body").innerText();
+  assert.doesNotMatch(body, /how does the login test work/);
+  assert.doesNotMatch(body, /check the null guard first/);
+
+  // Changing the range drops the previous candidates until the next query.
+  await p.getByRole("button", { name: "今天" }).click();
+  assert.equal(await p.locator(".learn-candidate").count(), 0);
+  assert.equal(await p.locator(".learn-candidates").count(), 0);
   assert.deepEqual(errors, []);
 });
 

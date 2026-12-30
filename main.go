@@ -100,6 +100,7 @@ func handler(addr string, db *sql.DB, sessions *sessionReader) http.Handler {
 	mux := http.NewServeMux()
 	registerTraceRoutes(mux, db, sessions)
 	registerAnalysisRoutes(mux, sessions.readSession)
+	registerLearningRoutes(mux, sessions)
 	mux.Handle("GET /", http.FileServerFS(web))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != addr || r.Header.Get("Sec-Fetch-Site") == "cross-site" && strings.HasPrefix(r.URL.Path, "/api/") {
