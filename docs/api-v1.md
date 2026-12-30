@@ -48,6 +48,8 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 `GET /api/index/status` 的 `resumed` 和 `rebuilt` 分别是最近一次扫描从已校验游标恢复和已提交重建首批的文件数。若 `retryable` 为 true，后续批次可能尚未导入完。索引模式下补丁定位绑定来源、代次、偏移和内容，数字 id 仅用于请求当前差异，不用于排序。旧定位返回 409，请刷新当前会话再展开。
 
+未写完的尾行不参与已提交前缀校验，即使尾行超过读取缓冲区也能查看此前有效的补丁。一次成功的目录遍历后，仅对当前进程已跟踪且确认消失的来源清理索引派生记录，并在同一事务里从其余副本恢复调用状态。保留代次，清空游标偏移和旧摘要，原路径重新出现时重新导入。没有路径证据的历史来源不做推断清理。
+
 重建首批提交失败时，当前进程保留上次已提交的调用和用量，隐藏失效的文件差异。重启后若无可恢复的内存快照，需等重试成功才能看到该来源。
 
 分析模块通过 `registerAnalysisRoutes(mux, read)` 接收只读函数 `read(ctx, projectID, sessionKey)`，返回 `[]Call`、`[]sessionObservation` 和错误。两键都必须匹配。调用按时间及稳定键倒序，用量保留记录顺序。结果取自最近一次扫描发布的已提交快照，查询不触发扫描。未启用索引、初始化失败、尚未发布快照或扫描中断且没有匹配记录时返回 `errIndexUnavailable`。完整扫描后范围不匹配才返回 `sql.ErrNoRows`。D05 统计接口由分析模块接入。
@@ -68,21 +70,30 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 `?include=stats` 只返回统计字段与 `scope`，省略 `trend`、`observations` 和 `sources`。
 
-页面在索引就绪时监听当前 `sessionKey` 请求该接口：旧请求通过取消和会话键核对丢弃，切换会话时不显示上一会话的数字；加载中、404 空态、5xx 重试分别展示，并标出统计范围。同一会话刷新快照后按用量点内容变化重取统计，卡片、范围和趋势取自同一响应，不混用两次快照。旧模式保留基于已加载快照的本地用量面板。
+页面在索引就绪时监听当前 `sessionKey` 请求该接口：旧请求通过取消和会话键核对丢弃，切换会话时不显示上一会话的数字；加载中、404 空态、5xx 重试分别展示，并标出统计范围。同一会话的快照成功解析并替换后重新获取统计，即使用量点不变也能同步调用状态。等待新统计期间隐藏旧数字。快照请求暂时失败或解析失败时，保留上次的时间线与统计。旧模式保留基于已加载快照的本地用量面板。
 
 ## 后续索引模式约定
 
-以下接口尚未启用（`GET /api/sessions` 已由 #14 接入，按 projectId 过滤、按最近活动时间和 sessionKey 倒序分页，列表契约以该 PR 为准）。旧模式查询新会话列表返回 404，服务故障返回 5xx。时间采用 Unix 毫秒，范围为左闭右开，页面按本地时间显示。状态区分成功、失败、未知、未完成。缺失量为 null，实测零保留 0。
+以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
-- `GET /api/sessions` 按 projectId 过滤，按最近活动时间和 sessionKey 倒序。`GET /api/sessions/{id}/calls` 按开始时间和 callKey 倒序，支持 tool、status 和 callKey。两者返回 `{items, nextCursor}`，limit 默认 25、上限 100，末页游标为 null。游标绑定筛选范围，数据变化时可要求刷新。
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
 - `GET /api/learning/candidates` 按需建立临时索引。`POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
+
+## D06 调用分页与时间线
+
+显式索引模式下，`GET /api/sessions/{id}/calls?projectId=…` 读取已发布的单会话调用，路径中的 `id` 为 `sessionKey`。项目和会话必须同时匹配。请求不扫描日志，响应禁止缓存。旧模式不注册此路由。
+
+- 返回 `{items, nextCursor}`，按开始时间和 `callKey` 倒序排列。`limit` 默认为 25，可选 1 至 100，末页的 `nextCursor` 为 null。
+- 可组合 `tool`、`status` 和 `callKey` 精确筛选。状态取 `success`、`failed`、`unknown` 或 `pending`，未完成优先于结果状态。当前会话没有对应调用时返回空数组。筛选和翻页不改变整段会话统计。
+- 续页将 `nextCursor` 作为 `cursor` 原样传回。无效参数、复用其他项目、会话或筛选条件的游标返回 400。调用数据发生变化（包括补写完成状态）时旧游标返回 409，应刷新会话后从首页重新加载。查无该会话返回 404，索引不可用、尚未发布快照或扫描中断且查无匹配时返回 503。
+
+`GET /api/sessions/{id}/snapshot?projectId=…&view=timeline` 返回同一快照的首批至多 25 条 `calls` 及 `nextCursor`，续页使用上述调用接口。另含整段会话的 `context`、按调用倒序首次出现去重的工具名 `tools`、带文件变更元数据的调用 `edits`（不含补丁正文）及最早调用时间 `startedAt`（无调用时省略）。不传 `view` 仍返回完整调用列表。
 
 ## D05 会话列表与单会话快照
 
 仅在显式索引模式下注册以下两个 GET 接口。旧模式首次请求列表返回 404，页面回到原面板。索引初始化失败或会话目录不可用时列表返回 503，页面提供重试。响应禁止缓存。
 
-- `/api/sessions` 可选 `projectId`，按最近活动时间和 `sessionKey` 倒序排列。`limit` 默认为 25，范围为 1 到 100。响应含 `items`、`nextCursor`、`skipped`，首批另含项目键到名称的映射 `projects`。每条摘要含双键、`session`、`project`、`at`、`calls` 和 `failures`，后两项为次数。末页 `nextCursor` 为 null。
+- `/api/sessions` 可选 `projectId`，按最近活动时间和 `sessionKey` 倒序排列。最近活动取有效记录中的最新时间，包括工具返回事件。`limit` 默认为 25，范围为 1 到 100。响应含 `items`、`nextCursor`、`skipped`，首批另含项目键到名称的映射 `projects`。每条摘要含双键、`session`、`project`、`at`、`calls` 和 `failures`，后两项为次数。末页 `nextCursor` 为 null。
 - 翻页时保持项目范围并把上次的 `nextCursor` 作为 `cursor` 传回。无效参数或跨项目游标返回 400。首页刷新发布快照，续页复用快照。服务重启后首次续页会重建快照。已发布的会话摘要列表发生变化时，旧游标返回 409，需重新加载首页。
-- `/api/sessions/{id}/snapshot?projectId=…` 用路径中的 `sessionKey` 和必填的项目键读取单个会话，返回 `calls` 数组及可选的 `context` 用量观测。请求不触发扫描。项目参数缺失、为空或重复返回 400。完整扫描后查无匹配返回 404。索引不可用、快照尚未发布或扫描中断且查无匹配时返回 503。
+- `/api/sessions/{id}/snapshot?projectId=…` 用路径中的 `sessionKey` 和必填的项目键读取单个会话，返回 `calls` 数组及可选的 `context` 用量观测。请求不触发扫描。项目参数缺失、为空或重复返回 400。完整扫描后查无匹配返回 404，页面清除旧详情并返回当前范围的会话列表。索引不可用、快照尚未发布或扫描中断且查无匹配时返回 503。

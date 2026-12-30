@@ -50,6 +50,7 @@ func listSessions(data map[sessionKeys]*sessionData, skipped int) sessionListing
 		for _, p := range d.points {
 			row.At = max(row.At, p.At)
 		}
+		row.At = max(row.At, d.lastActivity)
 		list.projects[keys.ProjectID] = row.Project
 		list.rows = append(list.rows, row)
 	}

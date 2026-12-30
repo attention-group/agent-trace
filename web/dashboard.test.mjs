@@ -342,10 +342,7 @@ test("session list retries 503 and reads only the selected session", { timeout: 
   assert.deepEqual(errors, [[503, url + "api/sessions"]]);
 });
 
-test("timeline retries a page and locates a filtered call without changing stats", { timeout: 45000 }, async (t) => {
-  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
-    "-sessions", dir, "-index", join(home, "index.db"),
-  ]);
+async function writePagedSession(logs) {
   const lines = [{ type: "session_meta", payload: { id: "paged", cwd: "/sample/shop" } }];
   for (let i = 0; i < 26; i++) {
     const timestamp = i ? "2026-01-02T00:00:00Z" : "2026-01-01T00:00:00Z";
@@ -356,6 +353,49 @@ test("timeline retries a page and locates a filtered call without changing stats
     );
   }
   await writeFile(join(logs, "paged.jsonl"), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+}
+
+test("switching sessions discards a late call page", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  await writePagedSession(logs);
+  await copyFile("demo/codex/rollout-example.jsonl", join(logs, "demo.jsonl"));
+  await p.goto(url);
+  await p.getByRole("table").getByText("paged", { exact: true }).click();
+  let release, started;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const pending = new Promise((resolve) => { started = resolve; });
+  await p.route("**/calls?*cursor=*", async (route) => {
+    const response = await route.fetch();
+    started();
+    await gate;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const rows = p.locator("section.table tbody tr");
+  const loading = p.getByText("正在加载调用…", { exact: true });
+  try {
+    await p.getByRole("button", { name: "加载更多" }).click();
+    await pending;
+    await loading.waitFor();
+    await p.locator(".recent").getByText("example-login", { exact: true }).click();
+    await rows.getByText("src/login.ts", { exact: true }).waitFor();
+    assert.equal(await loading.count(), 0);
+  } finally {
+    release();
+  }
+  await p.waitForLoadState("networkidle");
+  assert.equal(await rows.count(), 4);
+  assert.equal(await rows.getByText("失败", { exact: true }).count(), 1);
+  assert.equal(await loading.count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("timeline retries a page and locates a filtered call without changing stats", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  await writePagedSession(logs);
   await p.goto(url);
   const detail = p.waitForResponse((r) => new URL(r.url()).pathname.endsWith("/snapshot"));
   await p.getByRole("table").getByText("paged", { exact: true }).click();
@@ -364,6 +404,8 @@ test("timeline retries a page and locates a filtered call without changing stats
   assert.ok(first.nextCursor);
   const rows = p.locator("section.table tbody tr");
   await rows.nth(24).waitFor();
+  const firstTime = await rows.first().locator("td").first().innerText();
+  assert.match(firstTime, /^\d{2}-\d{2} /);
   const scope = p.locator(".usage-scope");
   await scope.filter({ hasText: /整段会话 · 26 次调用/ }).waitFor();
   const stats = await scope.innerText();
@@ -375,6 +417,7 @@ test("timeline retries a page and locates a filtered call without changing stats
   await p.getByRole("button", { name: "重试" }).click();
   await rows.nth(25).getByText("失败").waitFor();
   assert.equal(await rows.count(), 26);
+  assert.equal(await rows.first().locator("td").first().innerText(), firstTime);
   await rows.nth(25).click();
   await p.getByRole("button", { name: "关闭" }).click();
   await p.getByLabel("按状态筛选").selectOption("成功");
@@ -385,6 +428,7 @@ test("timeline retries a page and locates a filtered call without changing stats
   await rows.getByText("失败").waitFor();
   assert.equal(await rows.count(), 1);
   assert.equal(await rows.first().getAttribute("aria-selected"), "true");
+  assert.match(await rows.first().locator("td").first().innerText(), /^\d{2}-\d{2} /);
   await p.getByRole("button", { name: "全部调用" }).click();
   await rows.nth(24).waitFor();
   await p.getByLabel("按状态筛选").selectOption("失败");
@@ -456,4 +500,40 @@ test("paging keeps equal timestamps distinct and switches between namesake proje
   assert.deepEqual(await rows.locator("button").allTextContents(), ["row-51"]);
   assert.equal(await more.count(), 0);
   assert.deepEqual(errors, []);
+});
+
+test("refresh clears a vanished session and keeps the project selector honest", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  const original = await readFile("demo/codex/rollout-example.jsonl", "utf8");
+  const file = join(logs, "login.jsonl");
+  await writeFile(file, original);
+  await writeFile(join(logs, "other.jsonl"), original.replace("example-login", "other-session").replace("/sample/shop", "/other/work"));
+  await p.goto(url);
+  const picker = p.getByLabel("选择项目");
+  await picker.selectOption({ label: "shop" });
+  await p.getByRole("table").getByText("example-login").click();
+  await p.getByText("查看差异", { exact: true }).first().click();
+  await p.locator("pre.patch").waitFor();
+
+  const scope = await picker.inputValue();
+  // A transient snapshot failure keeps the last good view.
+  await p.route("**/api/sessions/*/snapshot?*", (route) => route.fulfill({ status: 503 }), { times: 1 });
+  await p.getByRole("button", { name: "刷新", exact: true }).click();
+  await p.getByRole("alert").filter({ hasText: "保留上次结果" }).waitFor();
+  assert.equal(await p.locator("pre.patch").count(), 1);
+
+  await rm(file);
+  await p.getByRole("button", { name: "刷新", exact: true }).click();
+  await p.getByRole("alert").filter({ hasText: "所选会话已不存在" }).waitFor();
+  assert.equal(await p.locator("pre.patch, .session-stats").count(), 0);
+  assert.equal(await p.getByText("example-login").count(), 0);
+  assert.equal(await picker.inputValue(), scope);
+  assert.equal(await picker.locator("option:checked").innerText(), "所选项目暂无会话");
+  await picker.selectOption("");
+  await p.getByRole("table").getByText("other-session").click();
+  await p.getByText("会话时间线").waitFor();
+  assert.deepEqual(errors.map(([status]) => status), [503, 404]);
+  assert.equal(errors[0][1], errors[1][1]);
 });

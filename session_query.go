@@ -15,8 +15,9 @@ type sessionQuery func(ctx context.Context, projectID, sessionKey string) ([]Cal
 var errIndexUnavailable = errors.New("session index unavailable")
 
 type sessionData struct {
-	calls  []*Call
-	points []*sessionObservation
+	lastActivity int64
+	calls        []*Call
+	points       []*sessionObservation
 
 	versionOnce sync.Once
 	version     string
@@ -41,6 +42,11 @@ func (s *sessionReader) publish(snap sessionSnapshot) {
 		p := &snap.Context[i]
 		d := group(p.sessionKeys)
 		d.points = append(d.points, p)
+	}
+	for _, file := range s.files {
+		if d := s.published[keysForSession("codex", file.root, file.session)]; d != nil {
+			d.lastActivity = max(d.lastActivity, file.lastActivity)
+		}
 	}
 	s.listing = listSessions(s.published, snap.Skipped)
 }

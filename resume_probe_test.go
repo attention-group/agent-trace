@@ -442,3 +442,96 @@ func TestD04SessionQuery(t *testing.T) {
 		*points[0].Input = 0
 	}
 }
+
+func TestCommittedDiffWithPartialTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log.jsonl")
+	data, err := os.ReadFile("demo/codex/rollout-example.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := indexedReader(t, dir)
+	var id int64
+	for _, size := range []int{0, 65535, 65536, 70000} {
+		if err := os.WriteFile(path, append(data, strings.Repeat("a", size)...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := s.snapshot(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size == 0 {
+			for _, c := range snap.Calls {
+				if len(c.Files) != 0 {
+					id = c.ID
+					break
+				}
+			}
+		}
+		if _, ok := s.readDiff(id, 0); !ok {
+			t.Errorf("committed diff unavailable with %d pending bytes", size)
+		}
+	}
+	// A real change in the committed prefix still invalidates the location.
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), "example-login", "example-other", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.readDiff(id, 0); ok {
+		t.Fatal("served a patch from a changed prefix")
+	}
+}
+
+func TestRemovedSourceReelectsSurvivingCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "completed.jsonl")
+	const output = `{"timestamp":"2025-01-02T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"Exit code: 0"}}` + "\n"
+	if err := os.WriteFile(path, []byte(start+output), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pending.jsonl"), []byte(start), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := indexedReader(t, dir)
+	check := func(want string) {
+		t.Helper()
+		snap, err := s.snapshot(t.Context())
+		if err != nil || len(snap.Calls) != 1 || snap.Calls[0].Pending != (want == "pending") {
+			t.Fatalf("snapshot: %v %+v", err, snap)
+		}
+		var got string
+		if err := s.index.db.QueryRow("SELECT status FROM tool_calls WHERE call_key=?", snap.Calls[0].CallKey).Scan(&got); err != nil || got != want {
+			t.Fatalf("indexed call: want %q, got %q, err=%v", want, got, err)
+		}
+	}
+	check("success")
+	if err := os.Rename(path, path+".archived"); err != nil {
+		t.Fatal(err)
+	}
+	// The surviving file also advances before cleanup fails. The next scan
+	// must recover that commit rather than hash its suffix twice.
+	if err := os.WriteFile(filepath.Join(dir, "pending.jsonl"), []byte(start+"{\"type\":\"message\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Failure partway through cleanup must roll back and remain retryable.
+	if _, err := s.index.db.Exec("CREATE TEMP TRIGGER fail_retire BEFORE DELETE ON source_fingerprints BEGIN SELECT RAISE(ABORT, 'test'); END;"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.snapshot(t.Context()); err == nil || !s.indexStatus().Retryable {
+		t.Fatal("failed cleanup must allow retry")
+	}
+	var got string
+	if err := s.index.db.QueryRow("SELECT status FROM tool_calls").Scan(&got); err != nil || got != "success" {
+		t.Fatalf("partial cleanup: %q %v", got, err)
+	}
+	if _, err := s.index.db.Exec("DROP TRIGGER fail_retire"); err != nil {
+		t.Fatal(err)
+	}
+	check("pending")
+	if status := s.indexStatus(); status.Retryable || status.Committed != 5 {
+		t.Fatalf("retry should restore all five committed rows: %+v", status)
+	}
+	if err := os.Rename(path+".archived", path); err != nil {
+		t.Fatal(err)
+	}
+	check("success")
+}

@@ -10,6 +10,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,6 +34,8 @@ type sessionReader struct {
 type rollout struct {
 	source                   string
 	prefix                   hash.Hash
+	digest                   [sha256.Size]byte // Only the committed prefix, never a fragment of the pending tail.
+	lastActivity             int64
 	rebuild                  bool
 	stale                    bool
 	resumed, rebuilt         bool
@@ -175,6 +178,24 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	})
 	if err != nil {
 		return result, err
+	}
+	if s.index != nil && s.index.db != nil {
+		// Only retire paths this reader actually saw disappear. A skipped
+		// directory, permission error or a different log root is not deletion.
+		var removed []string
+		for path, old := range s.files {
+			if next[path] == nil {
+				if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+					removed = append(removed, old.source)
+				}
+			}
+		}
+		if len(removed) != 0 {
+			if err := retireSources(ctx, s.index.db, removed); err != nil {
+				s.index.retryable = true
+				return result, err
+			}
+		}
 	}
 	s.files = next
 	for keys, points := range histories {
@@ -401,8 +422,11 @@ func (r *rollout) apply(e event, line []byte, nextID *int64) bool {
 			if c := r.records[p.Item.ID]; c != nil {
 				c.finish(p.Item.Exit, p.Item.Status)
 				if d := p.Item.Duration; d != nil {
-					ms := d.Secs*1000 + d.Nanos/1e6
-					c.Duration = &ms
+					// Invalid optional metadata must not roll back the whole SQLite batch
+					// or overwrite a duration already inferred from the output timestamp.
+					if ms, ok := durationMillis(c.At, d.Secs, d.Nanos); ok {
+						c.Duration = &ms
+					}
 				}
 			}
 		}
@@ -448,6 +472,19 @@ func (r *rollout) apply(e event, line []byte, nextID *int64) bool {
 		}
 	}
 	return true
+}
+
+func durationMillis(start, secs, nanos int64) (int64, bool) {
+	if secs < 0 || nanos < 0 || nanos >= 1e9 {
+		return 0, false
+	}
+	// Both the duration and the derived end timestamp must fit in int64.
+	remainder := nanos / 1e6
+	limit := math.MaxInt64 - max(start, 0)
+	if remainder > limit || secs > (limit-remainder)/1000 {
+		return 0, false
+	}
+	return secs*1000 + remainder, true
 }
 
 func (r *rollout) missingID(id string) bool {

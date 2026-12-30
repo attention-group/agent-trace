@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { isValidPoint, validPoints, usageSources, fmtSources, fmtSource } from "./src/usage.ts";
-import { inputSummary, pointsVersion, statsCells, statsFromPoints, statsScopeLabel, fmtMs } from "./src/stats.ts";
+import { inputSummary, statsCells, statsFromPoints, statsScopeLabel, fmtMs } from "./src/stats.ts";
 import { analyzeContextTrend, compactionDiff, sameLocation, signedDelta } from "./src/trend.ts";
 
 test("usage helpers count measured input, keep zero values and label missing unknown", () => {
@@ -105,18 +105,6 @@ test("stats helpers keep measured zero separate from unknown", () => {
   assert.equal(fmtMs(0), "0 ms");
   assert.equal(fmtMs(999.4), "999 ms");
   assert.equal(fmtMs(1000), "1.00 s");
-});
-
-test("pointsVersion tracks point content instead of array identity", () => {
-  const base = [{ sessionKey: "k", projectId: "p", at: 1, turn: 1, input: 120 }];
-  assert.equal(pointsVersion(base), pointsVersion([{ ...base[0] }]));
-  assert.notEqual(
-    pointsVersion(base),
-    pointsVersion([...base, { sessionKey: "k", projectId: "p", at: 2, turn: 1, input: 180 }]),
-  );
-  assert.notEqual(pointsVersion(base), pointsVersion([{ ...base[0], input: 130 }]));
-  assert.notEqual(pointsVersion(base), pointsVersion([{ ...base[0], compacted: true }]));
-  assert.equal(pointsVersion([]), "");
 });
 
 test("stats scope label names the whole-session range", () => {
@@ -699,5 +687,46 @@ test("usage view: failed refresh shows retry instead of stale stats", { timeout:
   assert.equal(await p.locator("section.table tbody tr").count(), 6);
   assert.match(await p.locator(".usage-scope").innerText(), /统计范围：整段会话 · 6 次调用 · 1 个用量点/);
   assert.match(await p.locator(".usage-grid").innerText(), /最近输入\s*1,000/);
+  assert.deepEqual(errors, []);
+});
+
+test("usage view: only a committed snapshot replaces the displayed statistics", { timeout: 45000 }, async (t) => {
+  const lines = sessionUsageLines("snapshot-race", 111, 50);
+  const { p, logs, errors } = await openSessions(t, [["race.jsonl", { lines }]], { index: true, port: 19537 });
+  await openSession(p, "snapshot-race");
+  const cards = p.locator(".session-stats");
+  const rows = p.locator("section.table tbody tr");
+  assert.equal(await rows.count(), 1);
+  await appendFile(join(logs, "race.jsonl"),
+    '{"timestamp":"2026-01-01T00:00:03Z","type":"response_item","payload":{"type":"function_call","name":"read","call_id":"c2"}}\n');
+  const refresh = p.getByRole("button", { name: "刷新", exact: true });
+
+  // Response headers alone do not commit a snapshot. Keep the previous pair
+  // if parsing the body fails, even though the server saw the new call.
+  await p.route("**/api/sessions/*/snapshot?*", (route) => route.fulfill({ status: 200, body: "{" }), { times: 1 });
+  await refresh.click();
+  await p.getByText(/刷新失败，保留上次结果/).waitFor();
+  await p.waitForLoadState("networkidle");
+  assert.equal(await rows.count(), 1);
+  assert.match(await cards.innerText(), /未完成 0/);
+
+  // Call-only changes require new stats even if token usage is identical.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await p.route("**/api/sessions/*/stats?*", async (route) => {
+    await gate;
+    await route.continue();
+  }, { times: 1 });
+  const stats = p.waitForRequest("**/api/sessions/*/stats?*");
+  try {
+    await refresh.click();
+    await stats;
+    await rows.nth(1).waitFor();
+    assert.equal(await cards.count(), 0);
+    assert.equal(await p.getByText("正在加载会话统计…").count(), 1);
+  } finally {
+    release();
+  }
+  await cards.getByText(/未完成 1/).waitFor();
   assert.deepEqual(errors, []);
 });
