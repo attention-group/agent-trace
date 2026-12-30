@@ -342,6 +342,59 @@ test("session list retries 503 and reads only the selected session", { timeout: 
   assert.deepEqual(errors, [[503, url + "api/sessions"]]);
 });
 
+test("timeline retries a page and locates a filtered call without changing stats", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  const lines = [{ type: "session_meta", payload: { id: "paged", cwd: "/sample/shop" } }];
+  for (let i = 0; i < 26; i++) {
+    const timestamp = i ? "2026-01-02T00:00:00Z" : "2026-01-01T00:00:00Z";
+    const call_id = "run-" + i;
+    lines.push(
+      { timestamp, type: "response_item", payload: { type: "function_call", call_id, name: i ? "read" : "exec_command" } },
+      { timestamp, type: "response_item", payload: { type: "function_call_output", call_id, output: i ? { isError: false } : "Exit code: 1\n" } },
+    );
+  }
+  await writeFile(join(logs, "paged.jsonl"), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  await p.goto(url);
+  const detail = p.waitForResponse((r) => new URL(r.url()).pathname.endsWith("/snapshot"));
+  await p.getByRole("table").getByText("paged", { exact: true }).click();
+  const first = await (await detail).json();
+  assert.equal(first.calls.length, 25);
+  assert.ok(first.nextCursor);
+  const rows = p.locator("section.table tbody tr");
+  await rows.nth(24).waitFor();
+  const scope = p.locator(".usage-scope");
+  await scope.filter({ hasText: /整段会话 · 26 次调用/ }).waitFor();
+  const stats = await scope.innerText();
+  assert.match(stats, /整段会话 · 26 次调用/);
+  await p.route("**/calls?*cursor=*", (route) => route.fulfill({ status: 503 }), { times: 1 });
+  await p.getByRole("button", { name: "加载更多" }).click();
+  await p.getByRole("alert").getByText("重试").waitFor();
+  assert.equal(await rows.count(), 25);
+  await p.getByRole("button", { name: "重试" }).click();
+  await rows.nth(25).getByText("失败").waitFor();
+  assert.equal(await rows.count(), 26);
+  await rows.nth(25).click();
+  await p.getByRole("button", { name: "关闭" }).click();
+  await p.getByLabel("按状态筛选").selectOption("成功");
+  await rows.nth(24).waitFor();
+  const exact = p.waitForResponse((r) => new URL(r.url()).searchParams.has("callKey"));
+  await p.getByRole("button", { name: "定位已选调用" }).click();
+  assert.equal((await (await exact).json()).items.length, 1);
+  await rows.getByText("失败").waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.equal(await rows.first().getAttribute("aria-selected"), "true");
+  await p.getByRole("button", { name: "全部调用" }).click();
+  await rows.nth(24).waitFor();
+  await p.getByLabel("按状态筛选").selectOption("失败");
+  await rows.getByText("失败").waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.equal(await scope.innerText(), stats);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0][0], 503);
+});
+
 test("paging keeps equal timestamps distinct and switches between namesake projects", { timeout: 45000 }, async (t) => {
   const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
     "-sessions", dir, "-index", join(home, "index.db"),

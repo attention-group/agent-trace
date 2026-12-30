@@ -74,7 +74,7 @@ export function useDashboard() {
       if (!indexed || page !== 1) snapshot = await getSnapshot("/api/calls", signal);
       else if (session) {
         snapshot = await getSnapshot(
-          "/api/sessions/" + encodeURIComponent(session) + "/snapshot?projectId=" + encodeURIComponent(projectId),
+          "/api/sessions/" + encodeURIComponent(session) + "/snapshot?view=timeline&projectId=" + encodeURIComponent(projectId),
           signal,
         );
       }

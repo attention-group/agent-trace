@@ -158,7 +158,7 @@ func (s *sessionReader) serveSessionSnapshot(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "invalid project", 400)
 		return
 	}
-	calls, points, err := s.readSession(r.Context(), q.Get("projectId"), r.PathValue("id"))
+	d, err := s.lookupSession(r.Context(), q.Get("projectId"), r.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -168,5 +168,10 @@ func (s *sessionReader) serveSessionSnapshot(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if q.Get("view") == "timeline" {
+		d.writeTimeline(w, callFilter{project: q.Get("projectId"), session: r.PathValue("id")})
+		return
+	}
+	calls, points := d.copyRows()
 	json.NewEncoder(w).Encode(sessionSnapshot{Source: "codex", Calls: calls, Context: points})
 }
