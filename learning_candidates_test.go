@@ -167,6 +167,173 @@ func TestLearnCandidatesRangeAndAccessValidation(t *testing.T) {
 	}
 }
 
+// A rollout may write its first cwd after the first message. The whole file
+// must still resolve to one project and one session instead of splitting into
+// an "unspecified" copy and a named one.
+func TestLearnCandidatesLateCwdKeepsOneSessionAndProject(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "s2.jsonl",
+		`{"timestamp":"2026-03-01T10:00:00Z","type":"session_meta","payload":{"id":"S2"}}`,
+		messageLine("2026-03-01T10:01:00Z", "user", "S2 first question"),
+		`{"timestamp":"2026-03-01T10:01:30Z","type":"turn_context","payload":{"turn_id":"S2-t1","cwd":"/sample/shop"}}`,
+		messageLine("2026-03-01T10:02:00Z", "assistant", "S2 first answer"),
+	)
+	const addr = "127.0.0.1:9529"
+	h := handler(addr, nil, &sessionReader{dir: dir})
+	from, to := rangeQuery(t, "2026-03-01T09:00:00Z", "2026-03-01T11:00:00Z")
+	got := decodeCandidates(t, getCandidates(t, h, addr, "from="+from+"&to="+to))
+	if len(got.Items) != 1 || got.Items[0].SnippetCount != 2 || len(got.Items[0].Snippets) != 2 {
+		t.Fatalf("late cwd split the session: %+v", got.Items)
+	}
+	if len(got.Projects) != 1 || got.Projects[0].Name != "shop" || got.Items[0].ProjectName != "shop" {
+		t.Fatalf("late cwd must map the whole file to shop: %+v", got.Projects)
+	}
+	if got.Snippets != 2 {
+		t.Fatalf("snippet total = %d, want 2", got.Snippets)
+	}
+	shopID := got.Projects[0].ProjectID
+	filtered := decodeCandidates(t, getCandidates(t, h, addr, "from="+from+"&to="+to+"&projectId="+shopID))
+	if len(filtered.Items) != 1 || filtered.Items[0].SnippetCount != 2 || filtered.Snippets != 2 {
+		t.Fatalf("filtered shop must keep both snippets: %+v", filtered)
+	}
+}
+
+func TestLearnCandidatesCrossMidnightAndPureQASessions(t *testing.T) {
+	dir := t.TempDir()
+	// S1 crosses midnight: 23:59 and 00:01 in Asia/Shanghai.
+	writeRolloutFile(t, dir, "s1.jsonl",
+		`{"timestamp":"2026-03-01T15:00:00Z","type":"session_meta","payload":{"id":"S1","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-01T15:00:00Z","type":"turn_context","payload":{"turn_id":"S1-t1"}}`,
+		messageLine("2026-03-01T15:59:00Z", "user", "s1-before-midnight"),
+		messageLine("2026-03-01T16:01:00Z", "assistant", "s1-after-midnight"),
+	)
+	// S2 is pure Q&A without any tool call.
+	writeRolloutFile(t, dir, "s2.jsonl",
+		`{"timestamp":"2026-03-01T16:00:00Z","type":"session_meta","payload":{"id":"S2","cwd":"/sample/notes"}}`,
+		`{"timestamp":"2026-03-01T16:00:00Z","type":"turn_context","payload":{"turn_id":"S2-t1"}}`,
+		messageLine("2026-03-01T16:02:00Z", "user", "s2 pure question"),
+		messageLine("2026-03-01T16:03:00Z", "assistant", "s2 pure answer"),
+	)
+	// S3 lives in a third project and has an out-of-range question.
+	writeRolloutFile(t, dir, "s3.jsonl",
+		`{"timestamp":"2026-03-01T16:00:00Z","type":"session_meta","payload":{"id":"S3","cwd":"/sample/blog"}}`,
+		`{"timestamp":"2026-03-01T16:00:00Z","type":"turn_context","payload":{"turn_id":"S3-t1"}}`,
+		messageLine("2026-03-01T16:30:00Z", "user", "s3 in-range question"),
+		messageLine("2026-03-03T10:00:00Z", "assistant", "EXCLUDED_3"),
+	)
+	const addr = "127.0.0.1:9526"
+	h := handler(addr, nil, &sessionReader{dir: dir})
+	// Local day 2026-03-02 in Asia/Shanghai: [03-01 16:00Z, 03-02 16:00Z).
+	dayFrom, dayTo := rangeQuery(t, "2026-03-01T16:00:00Z", "2026-03-02T16:00:00Z")
+	day := decodeCandidates(t, getCandidates(t, h, addr, "from="+dayFrom+"&to="+dayTo))
+	if len(day.Items) != 3 || day.Snippets != 4 {
+		t.Fatalf("day window items: %+v total=%d", day.Items, day.Snippets)
+	}
+	byProject := map[string]learningCandidate{}
+	for _, item := range day.Items {
+		byProject[item.ProjectName] = item
+		for _, snippet := range item.Snippets {
+			if snippet.At < day.From || snippet.At >= day.To {
+				t.Fatalf("%s leaked an out-of-range snippet at %d", item.ProjectName, snippet.At)
+			}
+		}
+	}
+	if shop := byProject["shop"]; shop.SnippetCount != 1 || len(shop.Snippets) != 1 || shop.Snippets[0].Role != "assistant" {
+		t.Fatalf("cross-midnight shop should keep only the in-range snippet: %+v", shop)
+	}
+	if notes := byProject["notes"]; notes.SnippetCount != 2 || len(notes.Snippets) != 2 {
+		t.Fatalf("pure Q&A session should be listed: %+v", notes)
+	}
+	if blog := byProject["blog"]; blog.SnippetCount != 1 || len(blog.Snippets) != 1 {
+		t.Fatalf("EXCLUDED_3 must stay outside the range: %+v", blog)
+	}
+	if w := getCandidates(t, h, addr, "from="+dayFrom+"&to="+dayTo); strings.Contains(w.Body.String(), "EXCLUDED_3") ||
+		strings.Contains(w.Body.String(), "pure question") || strings.Contains(w.Body.String(), "s1-before-midnight") {
+		t.Fatalf("candidates leaked message text: %s", w.Body.String())
+	}
+
+	// Switching projects returns only the selected project's candidates.
+	var shopID, notesID string
+	for _, project := range day.Projects {
+		switch project.Name {
+		case "shop":
+			shopID = project.ProjectID
+		case "notes":
+			notesID = project.ProjectID
+		}
+	}
+	if shopID == "" || notesID == "" || len(day.Projects) != 3 {
+		t.Fatalf("unexpected project options: %+v", day.Projects)
+	}
+	shopOnly := decodeCandidates(t, getCandidates(t, h, addr, "from="+dayFrom+"&to="+dayTo+"&projectId="+shopID))
+	if len(shopOnly.Items) != 1 || shopOnly.Items[0].ProjectID != shopID || shopOnly.Snippets != 1 {
+		t.Fatalf("shop filter leaked other projects: %+v", shopOnly.Items)
+	}
+	notesOnly := decodeCandidates(t, getCandidates(t, h, addr, "from="+dayFrom+"&to="+dayTo+"&projectId="+notesID))
+	if len(notesOnly.Items) != 1 || notesOnly.Items[0].ProjectID != notesID || notesOnly.Snippets != 2 {
+		t.Fatalf("notes filter leaked other projects: %+v", notesOnly.Items)
+	}
+
+	// The first day only holds S1's before-midnight snippet.
+	firstFrom, firstTo := rangeQuery(t, "2026-03-01T15:00:00Z", "2026-03-01T16:00:00Z")
+	first := decodeCandidates(t, getCandidates(t, h, addr, "from="+firstFrom+"&to="+firstTo))
+	if len(first.Items) != 1 || first.Items[0].ProjectName != "shop" || first.Items[0].SnippetCount != 1 ||
+		first.Items[0].Snippets[0].Role != "user" {
+		t.Fatalf("first day should only list the pre-midnight snippet: %+v", first.Items)
+	}
+}
+
+func TestLearnCandidatesLeaveNoQuestionTextInIndex(t *testing.T) {
+	dir := t.TempDir()
+	const question = "synthetic-secret-question-7719"
+	const answer = "synthetic-secret-answer-7719"
+	writeRolloutFile(t, dir, "s2.jsonl",
+		`{"timestamp":"2026-03-01T10:00:00Z","type":"session_meta","payload":{"id":"S2","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-01T10:00:00Z","type":"turn_context","payload":{"turn_id":"S2-t1"}}`,
+		messageLine("2026-03-01T10:01:00Z", "user", question),
+		messageLine("2026-03-01T10:02:00Z", "assistant", answer),
+	)
+	dbPath := filepath.Join(t.TempDir(), "trace.db")
+	idx := startIndex(dbPath)
+	<-idx.done
+	if idx.err != nil {
+		t.Fatal(idx.err)
+	}
+	t.Cleanup(func() { idx.db.Close() })
+	reader := &sessionReader{dir: dir, index: idx}
+	if _, err := reader.snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	const addr = "127.0.0.1:9525"
+	h := handler(addr, nil, reader)
+	from, to := rangeQuery(t, "2026-03-01T09:00:00Z", "2026-03-01T11:00:00Z")
+	got := decodeCandidates(t, getCandidates(t, h, addr, "from="+from+"&to="+to))
+	if len(got.Items) != 1 || got.Items[0].SnippetCount != 2 {
+		t.Fatalf("unexpected candidates: %+v", got.Items)
+	}
+	check := func(body []byte, label string) {
+		t.Helper()
+		for _, secret := range []string{question, answer} {
+			if strings.Contains(string(body), secret) {
+				t.Fatalf("%s stored or returned raw message text %q", label, secret)
+			}
+		}
+	}
+	check(getCandidates(t, h, addr, "from="+from+"&to="+to).Body.Bytes(), "candidates response")
+	if _, err := idx.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(raw, "sqlite index")
+	wal, err := os.ReadFile(dbPath + "-wal")
+	if err == nil {
+		check(wal, "sqlite wal")
+	}
+}
+
 func rangeQuery(t *testing.T, from, to string) (string, string) {
 	t.Helper()
 	parse := func(value string) string {

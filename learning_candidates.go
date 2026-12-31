@@ -103,7 +103,10 @@ func messageText(raw json.RawMessage) string {
 }
 
 // scanLearningFile collects message positions from one rollout. Session ID,
-// cwd and turn follow the same first-value rules as the snapshot scanner.
+// cwd and turn follow the same first-value rules as the snapshot scanner, but
+// the cwd is resolved from the whole file first: a rollout can place its
+// first turn_context cwd after the first message, and every message in the
+// file must still land in the same project and session.
 func scanLearningFile(ctx context.Context, path string, visit func(learningPosition)) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -111,9 +114,21 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(f, 64<<10)
+	type pendingMessage struct {
+		at     int64
+		turn   int
+		role   string
+		digest string
+	}
 	var session, root, turnID string
 	var turn int
-	return scanLines(ctx, reader, nil, func(line []byte, size int64) error {
+	var messages []pendingMessage
+	setCwd := func(cwd string) {
+		if root == "" && cwd != "" {
+			root = cwd
+		}
+	}
+	err = scanLines(ctx, reader, nil, func(line []byte, size int64) error {
 		if line == nil {
 			return nil
 		}
@@ -122,11 +137,6 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 			return nil
 		}
 		p := e.Payload
-		setCwd := func(cwd string) {
-			if root == "" && cwd != "" {
-				root = cwd
-			}
-		}
 		switch e.Type {
 		case "session_meta":
 			if session == "" {
@@ -143,7 +153,7 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 			}
 			setCwd(p.Cwd)
 		case "response_item":
-			if p.Type != "message" || (p.Role != "user" && p.Role != "assistant") || session == "" {
+			if p.Type != "message" || (p.Role != "user" && p.Role != "assistant") {
 				return nil
 			}
 			text := messageText(p.Content)
@@ -154,25 +164,34 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 			if err != nil {
 				return nil
 			}
-			keys := keysForSession("codex", root, session)
-			name := "未指定项目"
-			if root != "" {
-				name = projectName(root)
-			}
 			digest := sha256.Sum256([]byte(text))
-			ms := at.UnixMilli()
-			visit(learningPosition{
-				ProjectID:   keys.ProjectID,
-				ProjectName: name,
-				SessionKey:  keys.SessionKey,
-				SnippetID:   stableKey("snippet", keys.SessionKey, strconv.Itoa(turn), strconv.FormatInt(ms, 10), p.Role, hex.EncodeToString(digest[:])),
-				At:          ms,
-				Turn:        turn,
-				Role:        p.Role,
-			})
+			messages = append(messages, pendingMessage{at: at.UnixMilli(), turn: turn, role: p.Role, digest: hex.EncodeToString(digest[:])})
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if session == "" {
+		return nil
+	}
+	keys := keysForSession("codex", root, session)
+	name := "未指定项目"
+	if root != "" {
+		name = projectName(root)
+	}
+	for _, m := range messages {
+		visit(learningPosition{
+			ProjectID:   keys.ProjectID,
+			ProjectName: name,
+			SessionKey:  keys.SessionKey,
+			SnippetID:   stableKey("snippet", keys.SessionKey, strconv.Itoa(m.turn), strconv.FormatInt(m.at, 10), m.role, m.digest),
+			At:          m.at,
+			Turn:        m.turn,
+			Role:        m.role,
+		})
+	}
+	return nil
 }
 
 // buildLearningPositions walks the session directory on demand and returns

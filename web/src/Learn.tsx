@@ -41,10 +41,52 @@ type CandidateItem = {
 type ProjectOption = { projectId: string; name: string };
 
 type CandidatesPayload = {
-  projects?: ProjectOption[];
-  items?: CandidateItem[];
-  snippets?: number;
+  projects: ProjectOption[];
+  items: CandidateItem[];
+  snippets: number;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// A truncated or otherwise malformed body must surface as a load error, never
+// as an empty result: validate the arrays and counters the view relies on.
+function parseCandidatesPayload(value: unknown): CandidatesPayload | null {
+  if (!isRecord(value)) return null;
+  const { projects, items, snippets } = value;
+  if (!Array.isArray(projects) || !Array.isArray(items)) return null;
+  if (typeof snippets !== "number" || !Number.isFinite(snippets) || snippets < 0) return null;
+  for (const project of projects) {
+    if (!isRecord(project) || typeof project.projectId !== "string" || typeof project.name !== "string") return null;
+  }
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.projectId !== "string" ||
+      typeof item.projectName !== "string" ||
+      typeof item.sessionKey !== "string" ||
+      typeof item.firstAt !== "number" ||
+      typeof item.lastAt !== "number" ||
+      typeof item.snippetCount !== "number" ||
+      !Array.isArray(item.snippets)
+    ) {
+      return null;
+    }
+    for (const snippet of item.snippets) {
+      if (
+        !isRecord(snippet) ||
+        typeof snippet.id !== "string" ||
+        typeof snippet.at !== "number" ||
+        typeof snippet.turn !== "number" ||
+        typeof snippet.role !== "string"
+      ) {
+        return null;
+      }
+    }
+  }
+  return { projects, items, snippets };
+}
 
 export function Learn() {
   const [now, setNow] = useState(() => new Date());
@@ -90,12 +132,22 @@ export function Learn() {
         signal: controller.signal,
         cache: "no-store",
       });
-      const payload: CandidatesPayload & { error?: string } = await response.json().catch(() => ({}));
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
       if (seq !== requestSeq.current) return;
-      if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
-      setProjects(payload.projects ?? []);
-      setItems(payload.items ?? []);
-      setTotalSnippets(payload.snippets ?? 0);
+      if (!response.ok) {
+        const message = isRecord(body) && typeof body.error === "string" ? body.error : `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+      const payload = parseCandidatesPayload(body);
+      if (!payload) throw new Error("invalid candidates payload");
+      setProjects(payload.projects);
+      setItems(payload.items);
+      setTotalSnippets(payload.snippets);
       setLoading(false);
     } catch (error) {
       if (seq !== requestSeq.current) return;

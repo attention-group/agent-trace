@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -216,7 +216,7 @@ function rolloutLines(sessionId, cwd, messages) {
   return lines.join("\n") + "\n";
 }
 
-async function openLearnWithFiles(t, time, timezoneId, files, port = "19532") {
+async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", extraArgs = []) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
   const logs = join(home, "sessions");
   await mkdir(logs, { recursive: true });
@@ -224,7 +224,7 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532") {
     await writeFile(join(logs, name), content);
   }
   const url = `http://127.0.0.1:${port}/learn.html`;
-  const server = spawn("./bin/agent-trace", ["-sessions", logs, "-port", port], {
+  const server = spawn("./bin/agent-trace", ["-sessions", logs, "-port", port, ...extraArgs], {
     stdio: "inherit",
     env: { ...process.env, HOME: home, CODEX_HOME: home },
   });
@@ -267,7 +267,7 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532") {
   });
   await p.clock.setFixedTime(time);
   await p.goto(url);
-  return { p, errors, requests, logs };
+  return { p, errors, requests, logs, home };
 }
 
 test("learn page: confirmed range lists candidates only after the query", { timeout: 45000 }, async (t) => {
@@ -304,6 +304,172 @@ test("learn page: confirmed range lists candidates only after the query", { time
   await p.getByRole("button", { name: "今天" }).click();
   assert.equal(await p.locator(".learn-candidate").count(), 0);
   assert.equal(await p.locator(".learn-candidates").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: cross-midnight range, pure Q&A and project switching keep rows scoped", { timeout: 45000 }, async (t) => {
+  const files = {
+    "s1.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-01T15:59:00Z", role: "user", text: "S1 before midnight question", turn: 1 },
+      { at: "2026-03-01T16:01:00Z", role: "assistant", text: "S1 after midnight answer", turn: 1 },
+    ]),
+    "s2.jsonl": rolloutLines("pure-qa-session", "/synthetic/notes", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "pure question never shown", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "pure answer never shown", turn: 1 },
+    ]),
+    "s3.jsonl": rolloutLines("blog-session", "/synthetic/blog", [
+      { at: "2026-03-02T03:00:00Z", role: "user", text: "blog question never shown", turn: 1 },
+      { at: "2026-03-03T10:00:00Z", role: "assistant", text: "EXCLUDED_3", turn: 2 },
+    ]),
+  };
+  const indexDb = join(tmpdir(), `agent-trace-learn-index-${process.pid}-${Date.now()}.db`);
+  t.after(() => rm(indexDb, { force: true }));
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+    "19533",
+    ["-index", indexDb],
+  );
+  assert.equal(requests.length, 0);
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(await p.locator(".learn-candidate").count(), 3);
+  const rows = await p.locator(".learn-candidate").allInnerTexts();
+  const shopRow = rows.find((row) => row.includes("shop"));
+  assert.ok(shopRow, "shop session should be listed");
+  assert.match(shopRow, /1 个片段/);
+  assert.match(shopRow, /2026-03-02 00:01 → 2026-03-02 00:01/);
+  const notesRow = rows.find((row) => row.includes("notes"));
+  assert.ok(notesRow, "pure Q&A session should be listed");
+  assert.match(notesRow, /2 个片段/);
+  assert.match(notesRow, /2026-03-02 10:00 → 2026-03-02 10:05/);
+  const blogRow = rows.find((row) => row.includes("blog"));
+  assert.ok(blogRow, "third project should be listed");
+  assert.match(blogRow, /1 个片段/);
+  assert.match(await p.locator(".learn-candidates-head + .learn-hint").innerText(), /4 个片段/);
+
+  const body = await p.locator("body").innerText();
+  for (const forbidden of [
+    "S1 before midnight question",
+    "S1 after midnight answer",
+    "pure question never shown",
+    "pure answer never shown",
+    "blog question never shown",
+    "EXCLUDED_3",
+  ]) {
+    assert.ok(!body.includes(forbidden), `page should not show ${forbidden}`);
+  }
+
+  // Trigger index ingestion, then make sure the SQLite index holds no raw Q&A either.
+  await fetch("http://127.0.0.1:19533/api/calls");
+  for (const file of [indexDb, `${indexDb}-wal`]) {
+    const bytes = await readFile(file).catch(() => Buffer.alloc(0));
+    const text = bytes.toString("utf8");
+    for (const forbidden of [
+      "S1 before midnight question",
+      "S1 after midnight answer",
+      "pure question never shown",
+      "pure answer never shown",
+      "blog question never shown",
+      "EXCLUDED_3",
+    ]) {
+      assert.ok(!text.includes(forbidden), `index ${file} should not store ${forbidden}`);
+    }
+  }
+
+  // Switch projects: previous project's rows disappear as soon as the filter changes.
+  await p.getByLabel("切换项目").selectOption({ label: "shop" });
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  assert.match(await p.locator(".learn-candidate").innerText(), /shop[\s\S]*1 个片段/);
+
+  await p.getByLabel("切换项目").selectOption({ label: "notes" });
+  await p.locator(".learn-candidate").filter({ hasText: "notes" }).waitFor();
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  const notesOnly = await p.locator(".learn-candidate").innerText();
+  assert.match(notesOnly, /notes/);
+  assert.match(notesOnly, /2 个片段/);
+  assert.doesNotMatch(notesOnly, /shop|blog/);
+
+  await p.getByLabel("切换项目").selectOption({ label: "全部项目" });
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).waitFor();
+  assert.equal(await p.locator(".learn-candidate").count(), 3);
+  assert.equal(requests.length, 4);
+
+  // A range without messages still renders the empty state rather than an error.
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-05");
+  await p.getByLabel("结束日期").fill("2026-03-05");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.getByText("该范围内没有学习候选。").waitFor();
+  assert.equal(await p.locator(".learn-candidate").count(), 0);
+  assert.equal(await p.locator(".learn-candidates-error").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: malformed candidates response shows error and retry restores rows", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-01T10:00:00Z", role: "user", text: "how does the login test work?", turn: 1 },
+      { at: "2026-03-01T10:05:00Z", role: "assistant", text: "check the null guard first", turn: 1 },
+    ]),
+  };
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-01T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  const responses = [
+    { status: 200, body: "{" },
+    { status: 200, body: JSON.stringify({ projects: [], items: [], snippets: "0" }) },
+  ];
+  await p.route("**/api/learning/candidates*", async (route) => {
+    const next = responses.shift();
+    if (!next) return route.continue();
+    return route.fulfill({ status: next.status, contentType: "application/json", body: next.body });
+  });
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-01");
+  await p.getByLabel("结束日期").fill("2026-03-01");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+
+  // Truncated JSON must surface as an error, never as the empty state.
+  const alert = p.locator(".learn-candidates-error");
+  await alert.waitFor();
+  assert.match(await alert.innerText(), /无法读取学习候选，请稍后重试。/);
+  assert.equal(await p.getByText("该范围内没有学习候选。").count(), 0);
+  assert.equal(await p.locator(".learn-candidate").count(), 0);
+
+  // Wrong field types are rejected the same way.
+  await alert.getByRole("button", { name: "重试" }).click();
+  await p.locator(".learn-candidates-error").filter({ hasText: "无法读取学习候选" }).waitFor();
+  assert.equal(requests.length, 2);
+  assert.equal(await p.getByText("该范围内没有学习候选。").count(), 0);
+
+  // Retrying then reaches the real server and restores the session rows.
+  await alert.getByRole("button", { name: "重试" }).click();
+  await p.locator(".learn-candidate").waitFor();
+  assert.equal(requests.length, 3);
+  assert.equal(await p.locator(".learn-candidates-error").count(), 0);
+   assert.equal(await p.locator(".learn-candidate").count(), 1);
+  const row = await p.locator(".learn-candidate").innerText();
+  assert.match(row, /shop/);
+  assert.match(row, /2 个片段/);
+  assert.match(row, /2026-03-01 18:00 → 2026-03-01 18:05/);
+
+  // A normal empty result still shows the empty state.
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-05");
+  await p.getByLabel("结束日期").fill("2026-03-05");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.getByText("该范围内没有学习候选。").waitFor();
+  assert.equal(await p.locator(".learn-candidates-error").count(), 0);
   assert.deepEqual(errors, []);
 });
 
