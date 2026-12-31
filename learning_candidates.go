@@ -107,10 +107,29 @@ func messageText(raw json.RawMessage) string {
 // the cwd is resolved from the whole file first: a rollout can place its
 // first turn_context cwd after the first message, and every message in the
 // file must still land in the same project and session.
+// learningLineSource records where a selected message came from so the
+// preview can check the file and line digest again before returning text.
+type learningLineSource struct {
+	Path   string
+	Offset int64
+	Size   int64
+	Digest string
+	Text   string
+}
+
 func scanLearningFile(ctx context.Context, path string, visit func(learningPosition)) error {
+	_, err := scanLearningFileDetailed(ctx, path, func(p learningPosition, _ learningLineSource) {
+		visit(p)
+	})
+	return err
+}
+
+// scanLearningFileDetailed is scanLearningFile plus the raw line location and
+// message text, used only by the preview read path.
+func scanLearningFileDetailed(ctx context.Context, path string, visit func(learningPosition, learningLineSource)) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(f, 64<<10)
@@ -119,9 +138,12 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 		turn   int
 		role   string
 		digest string
+		text   string
+		source learningLineSource
 	}
 	var session, root, turnID string
 	var turn int
+	var offset int64
 	var messages []pendingMessage
 	setCwd := func(cwd string) {
 		if root == "" && cwd != "" {
@@ -129,6 +151,8 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 		}
 	}
 	err = scanLines(ctx, reader, nil, func(line []byte, size int64) error {
+		lineOffset := offset
+		offset += size
 		if line == nil {
 			return nil
 		}
@@ -165,15 +189,23 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 				return nil
 			}
 			digest := sha256.Sum256([]byte(text))
-			messages = append(messages, pendingMessage{at: at.UnixMilli(), turn: turn, role: p.Role, digest: hex.EncodeToString(digest[:])})
+			raw := sha256.Sum256(line)
+			messages = append(messages, pendingMessage{
+				at:     at.UnixMilli(),
+				turn:   turn,
+				role:   p.Role,
+				digest: hex.EncodeToString(digest[:]),
+				text:   text,
+				source: learningLineSource{Path: path, Offset: lineOffset, Size: size, Digest: hex.EncodeToString(raw[:]), Text: text},
+			})
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if session == "" {
-		return nil
+		return "", nil
 	}
 	keys := keysForSession("codex", root, session)
 	name := "未指定项目"
@@ -189,9 +221,9 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 			At:          m.at,
 			Turn:        m.turn,
 			Role:        m.role,
-		})
+		}, m.source)
 	}
-	return nil
+	return session, nil
 }
 
 // buildLearningPositions walks the session directory on demand and returns
@@ -307,6 +339,10 @@ func buildLearningCandidates(positions []learningPosition, rng TimeRange, projec
 }
 
 func registerLearningRoutes(mux *http.ServeMux, sessions *sessionReader) {
+	previews := newLearningPreviewStore()
+	mux.HandleFunc("POST /api/learning/preview", func(w http.ResponseWriter, r *http.Request) {
+		serveLearningPreview(w, r, sessions, previews)
+	})
 	mux.HandleFunc("GET /api/learning/candidates", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")

@@ -25,6 +25,7 @@ import {
   toggleSession,
   toggleSnippet,
 } from "./src/learnSelection.ts";
+import { parsePreviewPayload } from "./src/learnPreview.ts";
 
 const HOUR = 3_600_000;
 
@@ -275,12 +276,14 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", { 
   const errors = [];
   p.on("pageerror", (e) => errors.push(e.message));
   const requests = [];
+  const previewRequests = [];
   p.on("request", (r) => {
     if (r.url().includes("/api/learning/candidates")) requests.push(r.url());
+    if (r.url().includes("/api/learning/preview")) previewRequests.push(r);
   });
   await p.clock.setFixedTime(time);
   await p.goto(url);
-  return { p, errors, requests, logs, home, indexDb };
+  return { p, errors, requests, previewRequests, logs, home, indexDb };
 }
 
 test("learn page: confirmed range lists candidates only after the query", { timeout: 45000 }, async (t) => {
@@ -993,5 +996,116 @@ test("learn page: switching projects clears picked sessions and ready state", { 
   assert.equal(await p.locator(".learn-selection-ready").count(), 0);
   assert.equal(await continueButton.isDisabled(), true);
   assert.equal(await clearButton.isDisabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test("preview payload parser rejects malformed shapes and keeps redaction flags", () => {
+  const valid = {
+    previewId: "p1",
+    from: 10,
+    to: 20,
+    target: "offline-mock",
+    selectionDigest: "d1",
+    sessions: ["sk-1"],
+    snippets: [
+      {
+        projectId: "p",
+        projectName: "shop",
+        sessionKey: "sk-1",
+        snippetId: "s1",
+        at: 15,
+        turn: 1,
+        role: "user",
+        text: "redacted",
+        redacted: true,
+        truncated: false,
+      },
+    ],
+    modelCalls: 0,
+  };
+  assert.deepEqual(parsePreviewPayload(valid), valid);
+  assert.equal(parsePreviewPayload(null), null);
+  assert.equal(parsePreviewPayload({ ...valid, previewId: "" }), null);
+  assert.equal(parsePreviewPayload({ ...valid, snippets: [{ ...valid.snippets[0], text: 1 }] }), null);
+  assert.equal(parsePreviewPayload({ ...valid, snippets: [{ ...valid.snippets[0], redacted: "yes" }] }), null);
+  assert.equal(parsePreviewPayload({ ...valid, sessions: [1] }), null);
+  assert.equal(parsePreviewPayload({ ...valid, modelCalls: "0" }), null);
+});
+
+test("learn page: preview redacts picked snippets, can be cancelled and asks to reselect after source changes", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      {
+        at: "2026-03-02T02:00:00Z",
+        role: "user",
+        text: "please use sk-synth-SECRET1234567890 and password=hunter2 for login",
+        turn: 1,
+      },
+      {
+        at: "2026-03-02T02:05:00Z",
+        role: "assistant",
+        text: "run this patch:\n```diff\n+return user?.id;\n```\nExit code: 0\nvisible tail",
+        turn: 1,
+      },
+    ]),
+    "blog.jsonl": rolloutLines("blog-session", "/synthetic/blog", [
+      { at: "2026-03-02T03:00:00Z", role: "assistant", text: "EXCLUDED_3", turn: 1 },
+    ]),
+  };
+  const { p, errors, logs, previewRequests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+    "19534",
+  );
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(previewRequests.length, 0, "listing candidates must not preview anything");
+
+  const shopRow = p.locator(".learn-candidate").filter({ hasText: "shop" });
+  const summary = p.locator(".learn-selection-summary");
+  const continueButton = p.locator(".learn-continue");
+  await shopRow.locator(".learn-session-check").check();
+  await continueButton.click();
+  await p.locator(".learn-preview").waitFor();
+  assert.equal(previewRequests.length, 1);
+  assert.equal(previewRequests[0].method(), "POST");
+  const posted = JSON.parse(previewRequests[0].postData() ?? "{}");
+  assert.equal(posted.items.length, 2);
+  assert.ok(posted.items.every((item) => item.projectId && item.sessionKey && item.snippetId));
+  assert.match(await p.locator(".learn-preview").innerText(), /离线模拟器（offline-mock）/);
+  assert.match(await p.locator(".learn-preview").innerText(), /模型调用 0 次/);
+  const previewText = await p.locator(".learn-preview").innerText();
+  assert.match(previewText, /\[已移除凭据\]/);
+  assert.match(previewText, /\[已移除代码块\]/);
+  assert.match(previewText, /visible tail/);
+  for (const forbidden of ["sk-synth-SECRET1234567890", "hunter2", "return user?.id", "Exit code: 0", "EXCLUDED_3"]) {
+    assert.ok(!previewText.includes(forbidden), `preview should not show ${forbidden}`);
+  }
+  assert.equal(await p.locator(".learn-preview-badge").count(), 2);
+
+  // Cancelling clears the preview panel and ready notice but keeps the picks.
+  await p.locator(".learn-preview").getByRole("button", { name: "取消预览" }).click();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+  assert.match(await summary.innerText(), /已选 1 个会话 · 2 个片段/);
+
+  // Rewriting the source makes the old picks stale on the next preview.
+  const rewritten = rolloutLines("shop-session", "/synthetic/shop", [
+    { at: "2026-03-02T02:00:00Z", role: "user", text: "changed question", turn: 1 },
+    { at: "2026-03-02T02:05:00Z", role: "assistant", text: "changed answer", turn: 1 },
+  ]);
+  await writeFile(join(logs, "shop.jsonl"), rewritten);
+  await continueButton.click();
+  await p.locator(".learn-preview-stale").waitFor();
+  assert.match(await p.locator(".learn-preview-stale").innerText(), /来源已变化，请重新选择片段/);
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(previewRequests.length, 2);
+  assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
+  assert.equal(await continueButton.isDisabled(), true);
   assert.deepEqual(errors, []);
 });

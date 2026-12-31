@@ -1,5 +1,16 @@
 import { useMemo, useRef, useState } from "react";
-import { CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Clock3, Globe2, ListChecks, Search } from "lucide-react";
+import {
+  CalendarDays,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Globe2,
+  ListChecks,
+  Search,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
 import {
   buildLearningSelection,
   emptySelection,
@@ -8,6 +19,7 @@ import {
   toggleSession,
   toggleSnippet,
 } from "./learnSelection";
+import { parsePreviewPayload, type PreviewPayload } from "./learnPreview";
 import {
   formatLocalDateTime,
   localDateString,
@@ -111,8 +123,13 @@ export function Learn() {
   const [selected, setSelected] = useState<string[]>(emptySelection);
   const [expanded, setExpanded] = useState<string[]>([]);
   const [ready, setReady] = useState<{ sessions: number; snippets: number } | null>(null);
+  const [preview, setPreview] = useState<PreviewPayload | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<{ kind: "stale" | "error"; message: string } | null>(null);
   const requestSeq = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
+  const previewSeq = useRef(0);
+  const previewInFlight = useRef<AbortController | null>(null);
   const result = useMemo(() => resolveRange(state.choice, now), [state.choice, now]);
   const zone = useMemo(() => timezoneLabel(now), [now]);
   const summary = useMemo(() => summarizeSelection(selected, items), [selected, items]);
@@ -120,7 +137,20 @@ export function Learn() {
   // Any change of the material on screen (new range, other project, refresh or
   // error) starts from an empty selection: old picks and expanded rows belong
   // to the previous list and must never carry over.
+  // A preview belongs to one exact selection: any change to the material or
+  // picks withdraws it and stops a pending preview request. A cancelled or
+  // superseded response must never repaint the panel.
+  function resetPreview() {
+    previewSeq.current += 1;
+    previewInFlight.current?.abort();
+    previewInFlight.current = null;
+    setPreview(null);
+    setPreviewLoading(false);
+    setPreviewError(null);
+  }
+
   function resetSelection() {
+    resetPreview();
     setSelected(emptySelection());
     setExpanded([]);
     setReady(null);
@@ -270,11 +300,13 @@ export function Learn() {
   function pickSession(sessionKey: string, select: boolean) {
     const item = items.find((candidate) => candidate.sessionKey === sessionKey);
     if (!item) return;
+    resetPreview();
     setSelected((current) => toggleSession(current, item, select));
     setReady(null);
   }
 
   function pickSnippet(snippetId: string, select: boolean) {
+    resetPreview();
     setSelected((current) => toggleSnippet(current, snippetId, select));
     setReady(null);
   }
@@ -286,22 +318,74 @@ export function Learn() {
   }
 
   function clearSelection() {
+    resetPreview();
     setSelected(emptySelection());
     setExpanded([]);
     setReady(null);
   }
 
-  // The next step previews the picked snippets. An empty selection cannot
-  // continue; a non-empty one is narrowed to the rows still listed for the
-  // confirmed window and project before it is handed on.
-  function proceed() {
+  function cancelPreview() {
+    resetPreview();
+    setReady(null);
+  }
+
+  // The next step asks the server to re-read only the picked snippets and
+  // return redacted text for a short-lived preview. The selection is narrowed
+  // to the rows still listed for the confirmed window and project first.
+  async function proceed() {
     if (!confirmed) return;
     const payload = buildLearningSelection(selected, items, {
       from: confirmed.range.from,
       to: confirmed.range.to,
     });
     if (payload.items.length === 0) return;
-    setReady(summarizeSelection(payload.items.map((item) => item.snippetId), items));
+    previewInFlight.current?.abort();
+    const controller = new AbortController();
+    previewInFlight.current = controller;
+    const seq = ++previewSeq.current;
+    setPreview(null);
+    setPreviewError(null);
+    setReady(null);
+    setPreviewLoading(true);
+    try {
+      const response = await fetch("/api/learning/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      if (seq !== previewSeq.current) return;
+      if (response.status === 409) {
+        // The sources moved on since the list was built: drop the stale picks
+        // so the next attempt starts from a fresh selection.
+        setSelected(emptySelection());
+        setExpanded([]);
+        setReady(null);
+        setPreview(null);
+        setPreviewLoading(false);
+        setPreviewError({ kind: "stale", message: "来源已变化，请重新选择片段。" });
+        return;
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const parsed = parsePreviewPayload(body);
+      if (!parsed) throw new Error("invalid preview payload");
+      setPreview(parsed);
+      setReady({ sessions: parsed.sessions.length, snippets: parsed.snippets.length });
+      setPreviewLoading(false);
+    } catch (error) {
+      if (seq !== previewSeq.current) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      setPreview(null);
+      setPreviewLoading(false);
+      setPreviewError({ kind: "error", message: "无法生成预览，请稍后重试。" });
+    }
   }
 
   return (
@@ -485,11 +569,68 @@ export function Learn() {
                   {summary.snippets === 0 && (
                     <p className="learn-hint learn-selection-empty">至少勾选一个片段后才能继续到预览。</p>
                   )}
+                  {previewLoading && (
+                    <div role="status" className="learn-preview-loading">
+                      <span>正在回读所选片段并移除敏感内容…</span>
+                      <button type="button" className="learn-preview-cancel" onClick={cancelPreview}>
+                        取消加载
+                      </button>
+                    </div>
+                  )}
+                  {previewError && (
+                    <p
+                      role="alert"
+                      className={`learn-preview-error ${previewError.kind === "stale" ? "learn-preview-stale" : ""}`.trim()}
+                    >
+                      <XCircle size={15} />
+                      {previewError.message}
+                    </p>
+                  )}
                   {ready && (
                     <p role="status" className="learn-selection-ready">
                       <CheckCircle2 size={15} />
                       选区已就绪：{ready.sessions} 个会话 · {ready.snippets} 个片段。
                     </p>
+                  )}
+                  {preview && (
+                    <section className="learn-preview" aria-label="脱敏预览">
+                      <div className="between learn-preview-head">
+                        <div>
+                          <h3>脱敏预览</h3>
+                          <p className="learn-preview-target">
+                            <ShieldCheck size={14} />
+                            目标：离线模拟器（offline-mock） · 模型调用 {preview.modelCalls} 次
+                          </p>
+                        </div>
+                        <button type="button" className="learn-preview-cancel" onClick={cancelPreview}>
+                          取消预览
+                        </button>
+                      </div>
+                      <p className="learn-hint">
+                        所选时间：{formatLocalDateTime(preview.from)} → {formatLocalDateTime(preview.to)} ·{" "}
+                        {preview.sessions.length} 个会话 · {preview.snippets.length} 个片段
+                      </p>
+                      <ol className="learn-preview-list">
+                        {preview.snippets.map((snippet) => (
+                          <li
+                            key={snippet.snippetId}
+                            className="learn-preview-snippet"
+                            data-snippet-id={snippet.snippetId}
+                          >
+                            <div className="learn-preview-meta">
+                              <span className="learn-preview-time">{formatLocalDateTime(snippet.at)}</span>
+                              <span>
+                                {snippet.projectName} · 第 {snippet.turn} 轮 ·{" "}
+                                {roleLabels[snippet.role] ?? snippet.role}
+                              </span>
+                              {snippet.redacted && <span className="learn-preview-badge">已脱敏</span>}
+                              {snippet.truncated && <span className="learn-preview-badge">已截断</span>}
+                            </div>
+                            <p className="learn-preview-text">{snippet.text}</p>
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
                   )}
                   <ul className="learn-candidate-list">
                     {items.map((item) => {
