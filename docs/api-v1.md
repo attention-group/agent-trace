@@ -77,7 +77,7 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
-- `GET /api/learning/candidates` 按需建立临时索引。`POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
+- `POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
 
 ## D06 调用分页与时间线
@@ -97,3 +97,22 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 - `/api/sessions` 可选 `projectId`，按最近活动时间和 `sessionKey` 倒序排列。最近活动取有效记录中的最新时间，包括工具返回事件。`limit` 默认为 25，范围为 1 到 100。响应含 `items`、`nextCursor`、`skipped`，首批另含项目键到名称的映射 `projects`。每条摘要含双键、`session`、`project`、`at`、`calls` 和 `failures`，后两项为次数。末页 `nextCursor` 为 null。
 - 翻页时保持项目范围并把上次的 `nextCursor` 作为 `cursor` 传回。无效参数或跨项目游标返回 400。首页刷新发布快照，续页复用快照。服务重启后首次续页会重建快照。已发布的会话摘要列表发生变化时，旧游标返回 409，需重新加载首页。
 - `/api/sessions/{id}/snapshot?projectId=…` 用路径中的 `sessionKey` 和必填的项目键读取单个会话，返回 `calls` 数组及可选的 `context` 用量观测。请求不触发扫描。项目参数缺失、为空或重复返回 400。完整扫描后查无匹配返回 404，页面清除旧详情并返回当前范围的会话列表。索引不可用、快照尚未发布或扫描中断且查无匹配时返回 503。
+
+## D06 学习候选
+
+`GET /api/learning/candidates` 在用户确认学习范围后按需构造临时问答位置索引，不随页面加载、快照刷新或索引导入扫描会话。临时索引只存在于本次请求的处理过程中，仅记录会话键、项目、轮次、角色、消息时间与内容摘要，不保存或回传问答正文，也不向 SQLite 写入任何行。
+
+查询参数：
+
+- `from`、`to`：必填，Unix 毫秒，左闭右开 `[from, to)`；缺省、非整数、负数或 `to <= from` 返回 400。
+- `projectId`：可选；提供时 `items` 只包含该项目。`projects` 始终列出该范围内出现过的项目，供页面切换。
+
+响应：
+
+- `from`、`to`、`projectId`（提供时回显）。
+- `projects`：`{projectId, name}`，按名称及项目键排序；`name` 仅为目录末段，不含路径。
+- `items`：按会话首次命中的消息时间升序，同一时间按 `sessionKey` 排序。每项包含 `projectId`、`projectName`、`sessionKey`、`firstAt`、`lastAt`、`snippetCount` 与 `snippets`。
+- `snippets`：本次过滤后的片段总数。每个片段含 `id`、`at`、`turn`、`role`；`id` 为会话键、轮次、消息时间、角色与正文摘要计算的不透明稳定键。列表不返回正文、原文长度、绝对路径或底层错误。
+- 会话只包含 `[from, to)` 内的片段；跨午夜的会话按消息时间切分。只含 user/assistant 问答、没有工具调用的会话同样出现在候选中。
+
+未启用会话目录（如 `-demo` 或旧模式）以及会话目录不可读时返回 503。`Cache-Control: no-store` 并保持现有本地访问保护。页面在范围变化或跨本地午夜时丢弃旧结果；切换项目和重试前按当前本地日期复核已确认的窗口，日期范围已变化时取消未完成的请求、清空候选并要求重新确认，自定义日期不变时仍按原范围查询。
