@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Only derived metadata leaves the reader on the normal snapshot path.
@@ -243,6 +244,11 @@ func (s *sessionReader) readDiff(id int64, index int) (string, bool) {
 				return "", false
 			}
 			defer f.Close()
+			// Verify the opened handle too: the path may change after Lstat.
+			opened, err := f.Stat()
+			if err != nil || !os.SameFile(info, opened) {
+				return "", false
+			}
 			if r.source != "" && (r.stale || !r.matchesPrefix(f)) {
 				return "", false
 			}
@@ -290,5 +296,12 @@ func (s *sessionReader) serveDiff(w http.ResponseWriter, r *http.Request) {
 		diff = strings.Join(lines[:maxLines], "\n")
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"diff": diff[:min(len(diff), maxBytes)], "truncated": truncated})
+	if len(diff) > maxBytes {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(diff[end]) {
+			end--
+		}
+		diff = diff[:end]
+	}
+	json.NewEncoder(w).Encode(map[string]any{"diff": diff, "truncated": truncated})
 }

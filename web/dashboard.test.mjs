@@ -262,6 +262,10 @@ test(
     assert.equal(await preview.count(), 0);
     assert.equal(errors.length, 1);
     assert.equal(errors[0][0], 409);
+    const commands = p.locator("section.table tbody tr").filter({ hasText: "exec_command" });
+    assert.equal(await commands.count(), 2);
+    assert.match(await commands.first().innerText(), /成功/);
+    assert.match(await commands.last().innerText(), /失败/);
     await p.getByRole("button", { name: "刷新" }).click();
     await p.getByText(/已重建 1 个文件/).waitFor();
     assert.equal(await preview.count(), 0);
@@ -536,4 +540,54 @@ test("refresh clears a vanished session and keeps the project selector honest", 
   await p.getByText("会话时间线").waitFor();
   assert.deepEqual(errors.map(([status]) => status), [503, 404]);
   assert.equal(errors[0][1], errors[1][1]);
+});
+
+test("indexed patches load once, cancel on session change and respect byte limits", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  const demo = await readFile("demo/codex/rollout-example.jsonl", "utf8");
+  await writeFile(join(logs, "demo.jsonl"), demo);
+  await writeFile(join(logs, "other.jsonl"), demo.replaceAll("example-login", "other-session")
+    .replaceAll("src/login.ts", "src/other.ts").replaceAll("+return user?.id ?? null;", "+" + "a".repeat(65535) + "界"));
+  const requests = [];
+  p.on("request", (r) => {
+    if (r.url().includes("/api/changes/")) requests.push(r.method());
+  });
+  await p.goto(url);
+  await p.getByRole("table").getByText("example-login", { exact: true }).click();
+  const login = p.locator(".change").filter({ hasText: "src/login.ts" });
+  await login.waitFor();
+  assert.deepEqual(requests, []);
+  await login.getByText("src/login.ts").click();
+  assert.match(await login.locator(".patch").innerText(), /return user\?\.id/);
+  assert.deepEqual(requests, ["POST"]);
+
+  // Delay a real response for the second file while the first preview is open.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await p.route("**/api/changes/**", async (route) => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const cancelled = p.waitForEvent("requestfailed", (r) => r.url().includes("/api/changes/"));
+  try {
+    await p.locator(".change").filter({ hasText: "tests/login.test.ts" }).getByText("查看差异").click();
+    await p.getByText("取消加载").waitFor();
+    await p.locator(".recent").getByText("other-session", { exact: true }).click();
+    await p.locator(".change").filter({ hasText: "src/other.ts" }).waitFor();
+    assert.equal(await p.locator(".patch").count(), 0);
+  } finally {
+    release();
+  }
+  await cancelled;
+  await p.waitForLoadState("networkidle");
+  assert.equal(await p.locator(".patch").count(), 0);
+  await p.locator(".change").filter({ hasText: "src/other.ts" }).getByText("查看差异").click();
+  await p.getByText(/预览仅显示前/).waitFor();
+  const patch = await p.locator(".patch").textContent();
+  assert.ok(!patch.includes("�") && Buffer.byteLength(patch.trimEnd()) <= 65536);
+  assert.deepEqual(requests, ["POST", "POST", "POST"]);
+  assert.deepEqual(errors, []);
 });
