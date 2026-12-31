@@ -116,3 +116,24 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 - 会话只包含 `[from, to)` 内的片段；跨午夜的会话按消息时间切分。只含 user/assistant 问答、没有工具调用的会话同样出现在候选中。
 
 未启用会话目录（如 `-demo` 或旧模式）以及会话目录不可读时返回 503。`Cache-Control: no-store` 并保持现有本地访问保护。页面在范围变化或跨本地午夜时丢弃旧结果；切换项目和重试前按当前本地日期复核已确认的窗口，日期范围已变化时取消未完成的请求、清空候选并要求重新确认，自定义日期不变时仍按原范围查询。
+
+## D07 学习选区
+
+候选列表上勾选的结果以显式片段列表提交，结构为 `{from, to, items}`：`from`、`to` 与候选查询使用同一个已确认窗口（Unix 毫秒，左闭右开），`items` 每项是 `{projectId, sessionKey, snippetId}`，项目随条目携带，因此「全部项目」下跨项目的选区也用同一种结构。页面把会话勾选和逐片段排除都展开成这个列表，不传勾选状态。
+
+服务端复用选区校验函数 `validateLearningSelection`（`learn_selection.go`）得到允许集合：
+
+- `from`、`to` 走与候选相同的窗口校验，越界、反序返回原错误。
+- `items` 为空返回 `ErrLearningSelectionEmpty`。
+- 每个片段必须命中该窗口下的候选位置，且位置的 `projectId`、`sessionKey` 与提交值都一致；项目不符、缺少项目、会话不符、时间不在 `[from, to)` 内或片段 ID 不存在都返回 `ErrLearningSelectionOutOfRange`，错误里只带被拒条目的序号，不回显片段、会话或项目。
+- 重复提交的同一片段只保留一次；返回的 `Items` 按消息时间、`sessionKey`、片段 ID 排序，`Sessions` 为同序去重后的会话键。
+
+页面行为：切换范围、重新查询、切换项目、候选读取失败或跨本地午夜丢弃候选时，选区、展开的行和就绪提示一起清空，不保留上一批材料的选择；空选区时「下一步：预览所选片段」和「清空选择」不可用并提示至少勾选一个片段；选中统计只计当前列表内的片段。`POST /api/learning/preview` 接收同一选区结构做回读。
+
+冒烟（合成数据，隔离 `HOME`、`CODEX_HOME`）：
+
+```sh
+npm run build --prefix web && go build -o bin/agent-trace .
+go test -run 'TestValidateLearningSelection' ./...
+node --test web/learn.test.mjs
+```
