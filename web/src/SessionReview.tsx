@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, FileDiff, Activity } from "lucide-react";
 import { type FileEdit, type Call, type Observation, type Snapshot, time, date } from "./trace";
 import { fmtSource, fmtSources, usageSources } from "./usage";
@@ -29,30 +29,50 @@ function Change({ c, file, index, onStale }: { c: Call; file: FileEdit; index: n
   const [result, setResult] = useState<{ diff: string; truncated: boolean }>();
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
   async function view() {
+    if (pending.current) {
+      pending.current.abort();
+      pending.current = null;
+      setBusy(false);
+      return;
+    }
     if (result) {
       setResult(undefined);
       return;
     }
     setError(false);
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
     setBusy(true);
     try {
       const response = await fetch("/api/changes/" + c.id + "/" + index, {
         method: "POST",
+        signal,
         headers: { "X-Agent-Trace": "view-diff" },
       });
+      if (signal.aborted) return;
       if (response.status === 409) {
         onStale();
         return;
       }
       if (!response.ok) throw Error();
-      setResult(await response.json());
+      const body = await response.json();
+      if (typeof body?.diff !== "string" || typeof body.truncated !== "boolean") throw Error();
+      if (!signal.aborted) setResult(body);
     } catch {
-      setError(true);
+      if (!signal.aborted) setError(true);
     } finally {
-      setBusy(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setBusy(false);
+      }
     }
   }
+  const path = file.path + (file.moveTo ? " → " + file.moveTo : "");
   return (
     <div className="change">
       <div className="change-head">
@@ -62,15 +82,16 @@ function Change({ c, file, index, onStale }: { c: Call; file: FileEdit; index: n
         </small>
         <span className="op">{actions[file.action]}</span>
         <strong>
-          {file.path}
-          {file.moveTo && " → " + file.moveTo}
+          {file.hasDiff ? (
+            <button className="patch-path" onClick={view} aria-expanded={!!result}>{path}</button>
+          ) : path}
         </strong>
         {file.hasDiff ? (
           <>
             <span className="plus">+{file.added}</span>
             <span className="minus">−{file.removed}</span>
-            <button className="diff-link" disabled={busy} onClick={view} aria-expanded={!!result}>
-              {busy ? "加载中" : result ? "收起差异" : "查看差异"}
+            <button className="diff-link" onClick={view} aria-expanded={!!result}>
+              {busy ? "取消加载" : result ? "收起差异" : "查看差异"}
             </button>
           </>
         ) : (
@@ -119,7 +140,7 @@ export function Files({ calls }: { calls: Call[] }) {
       <p>以下为日志记录的补丁。失败或未确认的请求可能没有写入文件。展开差异会显示代码原文。</p>
       {edits.map(({ c, file, index }) => (
         <Change
-          key={[c.id, index, file.path, file.action].join(":")}
+          key={[c.sessionKey, c.callKey, c.id, index, file.path, file.action].join(":")}
           c={c}
           file={file}
           index={index}

@@ -184,6 +184,13 @@
   min-width: 130px;
   font-weight: 500;
 }
+.patch-path {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.patch-path:hover {
+  text-decoration: underline;
+}
 .op {
   border-radius: 5px;
   background: #f0f4fa;
