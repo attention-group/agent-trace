@@ -17,6 +17,14 @@ import {
   timezoneLabel,
   withRange,
 } from "./src/learnRange.ts";
+import {
+  buildLearningSelection,
+  emptySelection,
+  sessionPickState,
+  summarizeSelection,
+  toggleSession,
+  toggleSnippet,
+} from "./src/learnSelection.ts";
 
 const HOUR = 3_600_000;
 
@@ -757,5 +765,129 @@ test("learn page: today, recent and custom range select local midnights", { time
   await p.getByRole("button", { name: "自定义" }).click();
   assert.equal(await p.getByLabel("开始日期").inputValue(), "");
   assert.equal(await p.getByLabel("结束日期").inputValue(), "");
+  assert.deepEqual(errors, []);
+});
+
+test("selection helpers dedupe picks and narrow payloads to listed snippets", () => {
+  const sessions = [
+    { projectId: "p-shop", sessionKey: "sk-shop", snippets: [{ id: "a1" }, { id: "a2" }] },
+    { projectId: "p-notes", sessionKey: "sk-notes", snippets: [{ id: "b1" }] },
+  ];
+  assert.deepEqual(emptySelection(), []);
+  let picked = toggleSession([], sessions[0], true);
+  assert.deepEqual(picked, ["a1", "a2"]);
+  assert.equal(sessionPickState(picked, sessions[0]), "all");
+  picked = toggleSnippet(picked, "a2", false);
+  assert.deepEqual(picked, ["a1"]);
+  assert.equal(sessionPickState(picked, sessions[0]), "some");
+  picked = toggleSession(picked, sessions[1], true);
+  assert.deepEqual(picked, ["a1", "b1"]);
+  assert.deepEqual(summarizeSelection(picked, sessions), { sessions: 2, snippets: 2 });
+
+  // Repeated picks and IDs from an earlier list never count or travel.
+  const payload = buildLearningSelection([...picked, "a1", "stale"], sessions, { from: 10, to: 20 });
+  assert.deepEqual(payload, {
+    from: 10,
+    to: 20,
+    items: [
+      { projectId: "p-shop", sessionKey: "sk-shop", snippetId: "a1" },
+      { projectId: "p-notes", sessionKey: "sk-notes", snippetId: "b1" },
+    ],
+  });
+  assert.deepEqual(summarizeSelection(["stale"], sessions), { sessions: 0, snippets: 0 });
+  assert.equal(sessionPickState(["a1", "stale"], sessions[0]), "some");
+
+  // Unchecking the last snippet of a session drops that session entirely.
+  picked = toggleSnippet(picked, "b1", false);
+  assert.deepEqual(summarizeSelection(picked, sessions), { sessions: 1, snippets: 1 });
+  assert.deepEqual(toggleSession(picked, sessions[0], false), []);
+});
+
+test("learn page: sessions can be picked across projects and one snippet excluded", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "shop question never shown", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "shop answer never shown", turn: 1 },
+    ]),
+    "notes.jsonl": rolloutLines("notes-session", "/synthetic/notes", [
+      { at: "2026-03-02T03:00:00Z", role: "user", text: "notes question never shown", turn: 1 },
+    ]),
+  };
+  const { p, errors } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+
+  const summary = p.locator(".learn-selection-summary");
+  const continueButton = p.locator(".learn-continue");
+  const clearButton = p.locator(".learn-clear");
+  assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
+  assert.equal(await continueButton.isDisabled(), true);
+  assert.equal(await clearButton.isDisabled(), true);
+  assert.match(await p.locator(".learn-selection-empty").innerText(), /至少勾选一个片段后才能继续到预览/);
+  await continueButton.click({ force: true });
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+
+  const shopRow = p.locator(".learn-candidate").filter({ hasText: "shop" });
+  const notesRow = p.locator(".learn-candidate").filter({ hasText: "notes" });
+  // Snippets stay collapsed until the session is expanded.
+  assert.equal(await shopRow.locator(".learn-snippet").count(), 0);
+
+  await shopRow.locator(".learn-session-check").check();
+  assert.match(await summary.innerText(), /已选 1 个会话 · 2 个片段/);
+  assert.equal(await continueButton.isDisabled(), false);
+  assert.equal(await clearButton.isDisabled(), false);
+  assert.equal(await p.locator(".learn-selection-empty").count(), 0);
+
+  await shopRow.getByRole("button", { name: "展开片段" }).click();
+  const snippets = shopRow.locator(".learn-snippet");
+  assert.equal(await snippets.count(), 2);
+  const snippetText = await snippets.allInnerTexts();
+  assert.match(snippetText[0], /2026-03-02 10:00[\s\S]*第 1 轮 · 用户/);
+  assert.match(snippetText[1], /2026-03-02 10:05[\s\S]*第 1 轮 · 助手/);
+  assert.equal(await shopRow.locator(".learn-snippet-check").nth(0).isChecked(), true);
+  assert.equal(await shopRow.locator(".learn-snippet-check").nth(1).isChecked(), true);
+
+  // Excluding one snippet leaves the session partially picked.
+  await shopRow.locator(".learn-snippet-check").nth(1).uncheck();
+  assert.match(await summary.innerText(), /已选 1 个会话 · 1 个片段/);
+  assert.equal(await shopRow.locator(".learn-session-check").evaluate((el) => el.indeterminate), true);
+  assert.equal(await shopRow.locator(".learn-session-check").isChecked(), false);
+
+  // A second session can be added; the count follows both projects.
+  await notesRow.locator(".learn-session-check").check();
+  assert.match(await summary.innerText(), /已选 2 个会话 · 2 个片段/);
+  assert.equal(await notesRow.locator(".learn-session-check").isChecked(), true);
+  const shopProject = await shopRow.getAttribute("data-project-id");
+  assert.notEqual(await notesRow.getAttribute("data-project-id"), shopProject);
+
+  await continueButton.click();
+  await p.locator(".learn-selection-ready").waitFor();
+  assert.match(await p.locator(".learn-selection-ready").innerText(), /选区已就绪：2 个会话 · 2 个片段/);
+
+  // Changing the selection withdraws the ready state until it is confirmed again.
+  await notesRow.locator(".learn-session-check").uncheck();
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+  assert.match(await summary.innerText(), /已选 1 个会话 · 1 个片段/);
+
+  // Clearing drops picks, expanded rows and the ready state together.
+  await clearButton.click();
+  assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
+  assert.equal(await continueButton.isDisabled(), true);
+  assert.equal(await clearButton.isDisabled(), true);
+  assert.equal(await p.locator(".learn-selection-empty").count(), 1);
+  assert.equal(await p.locator(".learn-snippet").count(), 0);
+  assert.equal(await shopRow.getByRole("button", { name: "展开片段" }).count(), 1);
+  const body = await p.locator("body").innerText();
+  for (const forbidden of ["shop question never shown", "shop answer never shown", "notes question never shown"]) {
+    assert.ok(!body.includes(forbidden), `page should not show ${forbidden}`);
+  }
   assert.deepEqual(errors, []);
 });

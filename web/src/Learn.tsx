@@ -1,5 +1,13 @@
 import { useMemo, useRef, useState } from "react";
-import { CalendarDays, CheckCircle2, Clock3, Globe2, Search } from "lucide-react";
+import { CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Clock3, Globe2, ListChecks, Search } from "lucide-react";
+import {
+  buildLearningSelection,
+  emptySelection,
+  sessionPickState,
+  summarizeSelection,
+  toggleSession,
+  toggleSnippet,
+} from "./learnSelection";
 import {
   formatLocalDateTime,
   localDateString,
@@ -12,6 +20,8 @@ import {
   type RangeChoice,
 } from "./learnRange";
 import "./learn.css";
+
+const roleLabels: Record<string, string> = { user: "用户", assistant: "助手" };
 
 const presets: { label: string; choice: RangeChoice }[] = [
   { label: "今天", choice: { mode: "today" } },
@@ -98,10 +108,23 @@ export function Learn() {
   const [selectedProject, setSelectedProject] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string[]>(emptySelection);
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [ready, setReady] = useState<{ sessions: number; snippets: number } | null>(null);
   const requestSeq = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   const result = useMemo(() => resolveRange(state.choice, now), [state.choice, now]);
   const zone = useMemo(() => timezoneLabel(now), [now]);
+  const summary = useMemo(() => summarizeSelection(selected, items), [selected, items]);
+
+  // Any change of the material on screen (new range, other project, refresh or
+  // error) starts from an empty selection: old picks and expanded rows belong
+  // to the previous list and must never carry over.
+  function resetSelection() {
+    setSelected(emptySelection());
+    setExpanded([]);
+    setReady(null);
+  }
 
   function clearCandidates() {
     requestSeq.current += 1;
@@ -111,6 +134,7 @@ export function Learn() {
     setTotalSnippets(0);
     setLoadError(null);
     setLoading(false);
+    resetSelection();
   }
 
   // Only a confirmed range asks the server for candidates. Each request owns
@@ -125,6 +149,7 @@ export function Learn() {
     setTotalSnippets(0);
     setLoadError(null);
     setLoading(true);
+    resetSelection();
     const query = new URLSearchParams({ from: String(range.from), to: String(range.to) });
     if (projectId) query.set("projectId", projectId);
     try {
@@ -240,6 +265,43 @@ export function Learn() {
     // Drop the visible rows before the new request starts so the previous
     // project's candidates never stay on screen while the filter changes.
     loadCandidates(range, projectId);
+  }
+
+  function pickSession(sessionKey: string, select: boolean) {
+    const item = items.find((candidate) => candidate.sessionKey === sessionKey);
+    if (!item) return;
+    setSelected((current) => toggleSession(current, item, select));
+    setReady(null);
+  }
+
+  function pickSnippet(snippetId: string, select: boolean) {
+    setSelected((current) => toggleSnippet(current, snippetId, select));
+    setReady(null);
+  }
+
+  function toggleExpanded(sessionKey: string) {
+    setExpanded((current) =>
+      current.includes(sessionKey) ? current.filter((key) => key !== sessionKey) : [...current, sessionKey],
+    );
+  }
+
+  function clearSelection() {
+    setSelected(emptySelection());
+    setExpanded([]);
+    setReady(null);
+  }
+
+  // The next step previews the picked snippets. An empty selection cannot
+  // continue; a non-empty one is narrowed to the rows still listed for the
+  // confirmed window and project before it is handed on.
+  function proceed() {
+    if (!confirmed) return;
+    const payload = buildLearningSelection(selected, items, {
+      from: confirmed.range.from,
+      to: confirmed.range.to,
+    });
+    if (payload.items.length === 0) return;
+    setReady(summarizeSelection(payload.items.map((item) => item.snippetId), items));
   }
 
   return (
@@ -396,21 +458,99 @@ export function Learn() {
                   <p className="learn-hint">
                     {items.length} 个会话 · {totalSnippets} 个片段
                   </p>
-                  <ul className="learn-candidate-list">
-                    {items.map((item) => (
-                      <li
-                        key={item.sessionKey}
-                        className="learn-candidate"
-                        data-project-id={item.projectId}
-                        data-session-key={item.sessionKey}
+                  <div className="learn-selection-bar">
+                    <p role="status" className="learn-hint learn-selection-summary">
+                      <ListChecks size={14} />
+                      已选 {summary.sessions} 个会话 · {summary.snippets} 个片段
+                    </p>
+                    <div className="learn-selection-actions">
+                      <button
+                        type="button"
+                        className="learn-clear"
+                        disabled={summary.snippets === 0}
+                        onClick={clearSelection}
                       >
-                        <span className="learn-candidate-project">{item.projectName}</span>
-                        <span className="learn-candidate-time">
-                          {formatLocalDateTime(item.firstAt)} → {formatLocalDateTime(item.lastAt)}
-                        </span>
-                        <span className="learn-candidate-count">{item.snippetCount} 个片段</span>
-                      </li>
-                    ))}
+                        清空选择
+                      </button>
+                      <button
+                        type="button"
+                        className="primary learn-continue"
+                        disabled={summary.snippets === 0}
+                        onClick={proceed}
+                      >
+                        下一步：预览所选片段
+                      </button>
+                    </div>
+                  </div>
+                  {summary.snippets === 0 && (
+                    <p className="learn-hint learn-selection-empty">至少勾选一个片段后才能继续到预览。</p>
+                  )}
+                  {ready && (
+                    <p role="status" className="learn-selection-ready">
+                      <CheckCircle2 size={15} />
+                      选区已就绪：{ready.sessions} 个会话 · {ready.snippets} 个片段。
+                    </p>
+                  )}
+                  <ul className="learn-candidate-list">
+                    {items.map((item) => {
+                      const picked = sessionPickState(selected, item);
+                      const open = expanded.includes(item.sessionKey);
+                      const pickedIds = new Set(selected);
+                      return (
+                        <li
+                          key={item.sessionKey}
+                          className="learn-candidate"
+                          data-project-id={item.projectId}
+                          data-session-key={item.sessionKey}
+                        >
+                          <div className="learn-candidate-row">
+                            <input
+                              type="checkbox"
+                              className="learn-session-check"
+                              aria-label={`选择会话 ${item.projectName}，${formatLocalDateTime(item.firstAt)} 起的 ${item.snippetCount} 个片段`}
+                              checked={picked === "all"}
+                              ref={(el) => {
+                                if (el) el.indeterminate = picked === "some";
+                              }}
+                              onChange={(e) => pickSession(item.sessionKey, e.target.checked)}
+                            />
+                            <span className="learn-candidate-project">{item.projectName}</span>
+                            <span className="learn-candidate-time">
+                              {formatLocalDateTime(item.firstAt)} → {formatLocalDateTime(item.lastAt)}
+                            </span>
+                            <span className="learn-candidate-count">{item.snippetCount} 个片段</span>
+                            <button
+                              type="button"
+                              className="learn-expand"
+                              aria-expanded={open}
+                              onClick={() => toggleExpanded(item.sessionKey)}
+                            >
+                              {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              {open ? "收起片段" : "展开片段"}
+                            </button>
+                          </div>
+                          {open && (
+                            <ul className="learn-snippet-list" aria-label={`${item.projectName} 的片段`}>
+                              {item.snippets.map((snippet) => (
+                                <li key={snippet.id} className="learn-snippet" data-snippet-id={snippet.id}>
+                                  <input
+                                    type="checkbox"
+                                    className="learn-snippet-check"
+                                    aria-label={`${formatLocalDateTime(snippet.at)} 第 ${snippet.turn} 轮 ${roleLabels[snippet.role] ?? snippet.role}`}
+                                    checked={pickedIds.has(snippet.id)}
+                                    onChange={(e) => pickSnippet(snippet.id, e.target.checked)}
+                                  />
+                                  <span className="learn-snippet-time">{formatLocalDateTime(snippet.at)}</span>
+                                  <span className="learn-snippet-meta">
+                                    第 {snippet.turn} 轮 · {roleLabels[snippet.role] ?? snippet.role}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </>
               )}
