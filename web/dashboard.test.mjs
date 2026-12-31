@@ -563,6 +563,21 @@ test("indexed patches load once, cancel on session change and respect byte limit
   assert.match(await login.locator(".patch").innerText(), /return user\?\.id/);
   assert.deepEqual(requests, ["POST"]);
 
+  // An already loaded preview must not survive a round trip or refetch itself.
+  const other = p.locator(".change").filter({ hasText: "src/other.ts" });
+  const switchTo = async (name, target) => {
+    await p.locator(".recent").getByText(name, { exact: true }).click();
+    await target.waitFor();
+    assert.equal(await p.locator(".patch").count(), 0);
+    assert.doesNotMatch(await p.locator("body").textContent(), /return user\?\.id/);
+  };
+  await switchTo("other-session", other);
+  await switchTo("example-login", login);
+  assert.deepEqual(requests, ["POST"]);
+  await login.getByText("src/login.ts").click();
+  assert.match(await login.locator(".patch").innerText(), /return user\?\.id/);
+  assert.deepEqual(requests, ["POST", "POST"]);
+
   // Delay a real response for the second file while the first preview is open.
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -575,19 +590,17 @@ test("indexed patches load once, cancel on session change and respect byte limit
   try {
     await p.locator(".change").filter({ hasText: "tests/login.test.ts" }).getByText("查看差异").click();
     await p.getByText("取消加载").waitFor();
-    await p.locator(".recent").getByText("other-session", { exact: true }).click();
-    await p.locator(".change").filter({ hasText: "src/other.ts" }).waitFor();
-    assert.equal(await p.locator(".patch").count(), 0);
+    await switchTo("other-session", other);
   } finally {
     release();
   }
   await cancelled;
   await p.waitForLoadState("networkidle");
   assert.equal(await p.locator(".patch").count(), 0);
-  await p.locator(".change").filter({ hasText: "src/other.ts" }).getByText("查看差异").click();
+  await other.getByText("查看差异").click();
   await p.getByText(/预览仅显示前/).waitFor();
   const patch = await p.locator(".patch").textContent();
   assert.ok(!patch.includes("�") && Buffer.byteLength(patch.trimEnd()) <= 65536);
-  assert.deepEqual(requests, ["POST", "POST", "POST"]);
+  assert.deepEqual(requests, ["POST", "POST", "POST", "POST"]);
   assert.deepEqual(errors, []);
 });
