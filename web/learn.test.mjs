@@ -527,6 +527,73 @@ test("learn page: project switch and retry after midnight drop yesterday's range
   assert.deepEqual(errors, []);
 });
 
+test("learn page: custom-date retry after midnight keeps the selected project in sync", { timeout: 60000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-01T15:59:00Z", role: "user", text: "SHOP_LATE_QUESTION", turn: 1 },
+      { at: "2026-03-01T15:59:30Z", role: "assistant", text: "SHOP_LATE_ANSWER", turn: 1 },
+    ]),
+    "notes.jsonl": rolloutLines("notes-session", "/synthetic/notes", [
+      { at: "2026-03-01T14:00:00Z", role: "user", text: "NOTES_QUESTION", turn: 1 },
+      { at: "2026-03-01T14:05:00Z", role: "assistant", text: "NOTES_ANSWER", turn: 1 },
+    ]),
+  };
+  // 2026-03-01 23:59 in Asia/Shanghai.
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-01T15:59:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  let failNext = false;
+  await p.route("**/api/learning/candidates*", async (route) => {
+    if (!failNext) return route.continue();
+    failNext = false;
+    return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+  });
+
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-01");
+  await p.getByLabel("结束日期").fill("2026-03-01");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /from=1772294400000&to=1772380800000/);
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
+
+  // Switching to shop fails while still on 03-01.
+  failNext = true;
+  await p.getByLabel("切换项目").selectOption({ label: "shop" });
+  const alert = p.locator(".learn-candidates-error");
+  await alert.waitFor();
+  assert.equal(requests.length, 2);
+  const shopKey = await p.getByLabel("切换项目").inputValue();
+  assert.ok(shopKey, "shop option should carry a project key");
+  assert.equal(new URL(requests[1]).searchParams.get("projectId"), shopKey);
+
+  // After midnight the custom range is still valid, so retry must keep the
+  // dropdown on shop to match the rows it asks for.
+  await p.clock.setFixedTime(new Date("2026-03-02T16:01:00Z")); // 2026-03-02 00:01
+  await alert.getByRole("button", { name: "重试" }).click();
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).waitFor();
+  assert.equal(requests.length, 3);
+  assert.equal(new URL(requests[2]).searchParams.get("from"), "1772294400000");
+  assert.equal(new URL(requests[2]).searchParams.get("to"), "1772380800000");
+  assert.equal(new URL(requests[2]).searchParams.get("projectId"), shopKey);
+  assert.equal(await p.getByLabel("切换项目").inputValue(), shopKey);
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  assert.equal(await p.getByLabel("开始日期").inputValue(), "2026-03-01");
+  assert.equal(await p.getByLabel("结束日期").inputValue(), "2026-03-01");
+
+  // Picking "全部项目" now fires a query and brings the notes row back.
+  await p.getByLabel("切换项目").selectOption("");
+  await p.locator(".learn-candidate").filter({ hasText: "notes" }).waitFor();
+  assert.equal(requests.length, 4);
+  assert.equal(new URL(requests[3]).searchParams.get("projectId") ?? "", "");
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
+  assert.deepEqual(errors, []);
+});
+
 test("learn page: malformed candidates response shows error and retry restores rows", { timeout: 45000 }, async (t) => {
   const files = {
     "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [

@@ -223,7 +223,12 @@ export function Learn() {
     const fresh = resolveRange(state.choice, at);
     if (!fresh.ok) return null;
     if (fresh.range.from !== confirmed.range.from || fresh.range.to !== confirmed.range.to) return null;
-    if (dayChanged) setConfirmed({ range: fresh.range, spanMs: fresh.spanMs });
+    if (dayChanged) {
+      // Custom dates resolve identically across days; keep the selected project
+      // too so the dropdown matches the rows that are still on screen.
+      setConfirmed({ range: fresh.range, spanMs: fresh.spanMs });
+      setSelectedProject(selectedProject);
+    }
     return fresh.range;
   }
 
