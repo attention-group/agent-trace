@@ -216,15 +216,18 @@ function rolloutLines(sessionId, cwd, messages) {
   return lines.join("\n") + "\n";
 }
 
-async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", extraArgs = []) {
+async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", { index = false } = {}) {
   const home = await mkdtemp(join(tmpdir(), "agent-trace-learn-"));
   const logs = join(home, "sessions");
+  const indexDb = join(home, "test.db");
   await mkdir(logs, { recursive: true });
   for (const [name, content] of Object.entries(files)) {
     await writeFile(join(logs, name), content);
   }
   const url = `http://127.0.0.1:${port}/learn.html`;
-  const server = spawn("./bin/agent-trace", ["-sessions", logs, "-port", port, ...extraArgs], {
+  const args = ["-sessions", logs, "-port", port];
+  if (index) args.push("-index", indexDb);
+  const server = spawn("./bin/agent-trace", args, {
     stdio: "inherit",
     env: { ...process.env, HOME: home, CODEX_HOME: home },
   });
@@ -234,7 +237,9 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", ex
       server.kill();
       await done;
     }
-    await rm(home, { recursive: true, force: true });
+    // The index lives inside home, so it is released only after the server
+    // has exited; retries cover Windows releasing SQLite handles first.
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   let ready = false;
   for (let n = 0; n < 60; n++) {
@@ -267,7 +272,7 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", ex
   });
   await p.clock.setFixedTime(time);
   await p.goto(url);
-  return { p, errors, requests, logs, home };
+  return { p, errors, requests, logs, home, indexDb };
 }
 
 test("learn page: confirmed range lists candidates only after the query", { timeout: 45000 }, async (t) => {
@@ -322,15 +327,13 @@ test("learn page: cross-midnight range, pure Q&A and project switching keep rows
       { at: "2026-03-03T10:00:00Z", role: "assistant", text: "EXCLUDED_3", turn: 2 },
     ]),
   };
-  const indexDb = join(tmpdir(), `agent-trace-learn-index-${process.pid}-${Date.now()}.db`);
-  t.after(() => rm(indexDb, { force: true }));
-  const { p, errors, requests } = await openLearnWithFiles(
+  const { p, errors, requests, indexDb } = await openLearnWithFiles(
     t,
     new Date("2026-03-02T12:00:00Z"),
     "Asia/Shanghai",
     files,
     "19533",
-    ["-index", indexDb],
+    { index: true },
   );
   assert.equal(requests.length, 0);
   await p.getByRole("button", { name: "自定义" }).click();
@@ -409,6 +412,118 @@ test("learn page: cross-midnight range, pure Q&A and project switching keep rows
   await p.getByText("该范围内没有学习候选。").waitFor();
   assert.equal(await p.locator(".learn-candidate").count(), 0);
   assert.equal(await p.locator(".learn-candidates-error").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: project switch and retry after midnight drop yesterday's range", { timeout: 60000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-01T15:59:00Z", role: "user", text: "SHOP_BEFORE_MIDNIGHT_QUESTION", turn: 1 },
+      { at: "2026-03-01T16:00:00Z", role: "assistant", text: "SHOP_AFTER_MIDNIGHT_ANSWER", turn: 1 },
+      { at: "2026-03-01T16:03:00Z", role: "user", text: "SHOP_LATE_QUESTION", turn: 2 },
+    ]),
+    "notes.jsonl": rolloutLines("notes-session", "/synthetic/notes", [
+      { at: "2026-03-01T14:00:00Z", role: "user", text: "NOTES_QUESTION", turn: 1 },
+      { at: "2026-03-01T14:05:00Z", role: "assistant", text: "NOTES_ANSWER", turn: 1 },
+    ]),
+  };
+  // 2026-03-01 23:50 in Asia/Shanghai; 今天（03-01）is the default range.
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-01T15:50:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  let failNext = false;
+  await p.route("**/api/learning/candidates*", async (route) => {
+    if (!failNext) return route.continue();
+    failNext = false;
+    return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+  });
+
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /from=1772294400000&to=1772380800000/);
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
+  const shopBefore = (await p.locator(".learn-candidate").allInnerTexts()).find((row) => row.includes("shop"));
+  assert.ok(shopBefore);
+  assert.match(shopBefore, /1 个片段/);
+  assert.match(shopBefore, /2026-03-01 23:59 → 2026-03-01 23:59/);
+
+  // Cross local midnight without a reload, then switch projects: yesterday's
+  // confirmed window must not be reused, and the rows disappear.
+  await p.clock.setFixedTime(new Date("2026-03-01T16:01:00Z")); // 2026-03-02 00:01
+  await p.getByLabel("切换项目").selectOption({ label: "shop" });
+  await p.locator(".learn-candidates").waitFor({ state: "detached" });
+  assert.equal(requests.length, 1, "switching projects must not query yesterday's window");
+  assert.equal(await p.locator(".learn-candidate").count(), 0);
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+  assert.equal(await p.getByText("该范围内没有学习候选。").count(), 0);
+  let summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-03-02 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-03-03 00:00/);
+
+  // Confirming again queries today's window and shows today's snippets only.
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /from=1772380800000&to=1772467200000/);
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  const shopToday = await p.locator(".learn-candidate").innerText();
+  assert.match(shopToday, /shop/);
+  assert.match(shopToday, /2 个片段/);
+  assert.match(shopToday, /2026-03-02 00:00 → 2026-03-02 00:03/);
+
+  // Custom dates keep their values across midnight and still query the same
+  // window from the project switcher after the day moves on.
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-01");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 3);
+  assert.match(requests[2], /from=1772294400000&to=1772467200000/);
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
+  await p.clock.setFixedTime(new Date("2026-03-02T16:01:00Z")); // 2026-03-03 00:01
+  await p.getByLabel("切换项目").selectOption({ label: "shop" });
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).waitFor();
+  assert.equal(requests.length, 4);
+  assert.match(requests[3], /from=1772294400000&to=1772467200000&projectId=/);
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  assert.match(await p.locator(".learn-candidate").innerText(), /shop[\s\S]*3 个片段/);
+  assert.equal(await p.getByLabel("开始日期").inputValue(), "2026-03-01");
+  assert.equal(await p.getByLabel("结束日期").inputValue(), "2026-03-02");
+  assert.match(await p.locator(".learn-confirmed").innerText(), /2026-03-01 00:00 → 2026-03-03 00:00/);
+
+  // A relative range failing just before midnight: retrying after midnight
+  // must drop the failed window instead of re-querying it.
+  await p.getByRole("button", { name: "最近 7 天" }).click();
+  await p.locator(".learn-summary").filter({ hasText: "2026-02-25 00:00" }).waitFor();
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 5);
+  assert.match(requests[4], /from=1771948800000&to=1772553600000/);
+  failNext = true;
+  await p.getByLabel("切换项目").selectOption({ label: "notes" });
+  const alert = p.locator(".learn-candidates-error");
+  await alert.waitFor();
+  assert.equal(requests.length, 6);
+  await p.clock.setFixedTime(new Date("2026-03-03T16:01:00Z")); // 2026-03-04 00:01
+  await alert.getByRole("button", { name: "重试" }).click();
+  await p.locator(".learn-candidates").waitFor({ state: "detached" });
+  assert.equal(requests.length, 6, "retry must not query the failed window after midnight");
+  assert.equal(await p.locator(".learn-candidate").count(), 0);
+  assert.equal(await p.locator(".learn-confirmed").count(), 0);
+  summary = await p.locator(".learn-summary").innerText();
+  assert.match(summary, /开始（含）\s*2026-02-26 00:00/);
+  assert.match(summary, /结束（不含）\s*2026-03-05 00:00/);
+
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  assert.equal(requests.length, 7);
+  assert.match(requests[6], /from=1772035200000&to=1772640000000/);
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
   assert.deepEqual(errors, []);
 });
 

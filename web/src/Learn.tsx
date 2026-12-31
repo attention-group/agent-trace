@@ -163,9 +163,9 @@ export function Learn() {
   // When the local calendar day has moved on, relative ranges must resolve
   // against the new day, and anything confirmed or picked under the old day
   // becomes stale; custom dates are kept as typed.
-  function refreshNow(): Date {
+  function refreshNow(): { at: Date; dayChanged: boolean } {
     const current = new Date();
-    if (localDateString(current) === localDateString(now)) return current;
+    if (localDateString(current) === localDateString(now)) return { at: current, dayChanged: false };
     setNow(current);
     setConfirmed(null);
     setSelectedProject("");
@@ -175,7 +175,7 @@ export function Learn() {
         ? { choice: previous.choice, picked: [] }
         : withRange(previous, previous.choice),
     );
-    return current;
+    return { at: current, dayChanged: true };
   }
 
   // Any range change starts a new query context: the previous confirmation and
@@ -203,7 +203,7 @@ export function Learn() {
   // while the page stayed open, so the confirmed range is resolved from the
   // current local date rather than from the last rendered summary.
   function confirm() {
-    const at = refreshNow();
+    const at = refreshNow().at;
     const fresh = resolveRange(state.choice, at);
     if (!fresh.ok) return;
     setConfirmed({ range: fresh.range, spanMs: fresh.spanMs });
@@ -211,12 +211,30 @@ export function Learn() {
     loadCandidates(fresh.range, "");
   }
 
+  // Switching projects and retrying both reuse the confirmed window, so both
+  // re-read the clock first. Once the local day has moved on a relative range
+  // resolves to a new window (or to nothing, on an invalid custom pair): the
+  // old confirmation and any in-flight response are dropped and the range has
+  // to be confirmed again. Custom dates resolve identically across days and
+  // stay queryable without re-confirming.
+  function reusableRange(): LearnRange | null {
+    if (!confirmed) return null;
+    const { at, dayChanged } = refreshNow();
+    const fresh = resolveRange(state.choice, at);
+    if (!fresh.ok) return null;
+    if (fresh.range.from !== confirmed.range.from || fresh.range.to !== confirmed.range.to) return null;
+    if (dayChanged) setConfirmed({ range: fresh.range, spanMs: fresh.spanMs });
+    return fresh.range;
+  }
+
   function switchProject(projectId: string) {
     if (projectId === selectedProject) return;
+    const range = reusableRange();
+    if (!range) return;
     setSelectedProject(projectId);
     // Drop the visible rows before the new request starts so the previous
     // project's candidates never stay on screen while the filter changes.
-    if (confirmed) loadCandidates(confirmed.range, projectId);
+    loadCandidates(range, projectId);
   }
 
   return (
@@ -354,7 +372,10 @@ export function Learn() {
                   {loadError}
                   <button
                     type="button"
-                    onClick={() => confirmed && loadCandidates(confirmed.range, selectedProject)}
+                    onClick={() => {
+                      const range = reusableRange();
+                      if (range) loadCandidates(range, selectedProject);
+                    }}
                   >
                     重试
                   </button>
