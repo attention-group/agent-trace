@@ -106,6 +106,13 @@ export function useDashboard() {
     if (!data) return;
     const view = { page, project, session, projectId };
     if (busy && page === data.page && project === data.project && session === data.session) return;
+    if (page === 3) {
+      request.current?.abort();
+      setBusy(false);
+      setError("");
+      setData({ ...view, indexed: true, snapshot: empty });
+      return;
+    }
     if (!data.indexed || (page !== 1 && data.page !== 1 && data.snapshot !== empty)) {
       request.current?.abort();
       setBusy(false);

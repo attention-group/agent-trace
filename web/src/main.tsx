@@ -45,11 +45,12 @@ import { useCallPages } from "./useCallPages";
 import { useDashboard } from "./useDashboard";
 import { Charts, Metrics } from "./Charts";
 import { IndexStatus, TraceContext, useIndexStatus } from "./IndexStatus";
+import { Live } from "./Live";
 import "./style.css";
 
 import { Files, FileReview, UsageReview } from "./SessionReview";
-const pages = ["运行概览", "会话记录", "工具分析"] as const;
-const icons = [LayoutDashboard, MessagesSquare, Wrench];
+const pages = ["运行概览", "会话记录", "工具分析", "实时采集"] as const;
+const icons = [LayoutDashboard, MessagesSquare, Wrench, Activity];
 const toolIcons: Record<string, typeof Terminal> = {
   Read: FileText,
   apply_patch: FilePenLine,
@@ -333,6 +334,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
         </div>
         <nav>
           {pages.map((label, i) => {
+            if (i === 3 && !indexed) return null;
             const Icon = icons[i];
             return (
               <button key={label} className={page === i ? "active" : ""} onClick={() => go(i)}>
@@ -369,7 +371,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
           <CircleHelp size={15} />
         </button>
       </aside>
-      <main>
+      {page === 3 ? <Live /> : <main>
         <header className="between">
           <div className="flex">
             <label className="picker flex">
@@ -590,7 +592,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
             </>
           )}
         </div>
-      </main>
+      </main>}
       {info && (
         <Dialog heading="数据来源" close={() => setInfo(false)}>
           <p>

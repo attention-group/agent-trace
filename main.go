@@ -11,9 +11,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -121,6 +124,7 @@ func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader
 	if sessions != nil {
 		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
 		if sessions.index != nil {
+			mux.HandleFunc("GET /api/live/status", sessions.serveLiveStatus)
 			mux.HandleFunc("GET /api/sessions", sessions.serveSessions)
 			mux.HandleFunc("GET /api/sessions/{id}/calls", sessions.serveSessionCalls)
 			mux.HandleFunc("GET /api/sessions/{id}/snapshot", sessions.serveSessionSnapshot)
@@ -195,5 +199,12 @@ func main() {
 	addr := "127.0.0.1:" + strconv.Itoa(*port)
 	fmt.Printf("Agent Trace  http://%s/\n", addr)
 	server := http.Server{Addr: addr, Handler: handler(addr, db, sessions), ReadHeaderTimeout: 5 * time.Second}
-	log.Fatal(server.ListenAndServe())
+	if sessions == nil || sessions.index == nil {
+		log.Fatal(server.ListenAndServe())
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := sessions.serveIndexed(ctx, &server); err != nil {
+		log.Fatal(err)
+	}
 }
