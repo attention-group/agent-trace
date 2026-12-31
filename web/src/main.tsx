@@ -39,7 +39,9 @@ import {
   title,
   tools,
   type Call,
+  type Snapshot,
 } from "./trace";
+import { useCallPages } from "./useCallPages";
 import { useDashboard } from "./useDashboard";
 import { Charts, Metrics } from "./Charts";
 import { IndexStatus, TraceContext, useIndexStatus } from "./IndexStatus";
@@ -108,12 +110,14 @@ function Timeline({
   calls,
   heading,
   inspect,
+  snapshot,
   ascending = false,
   local,
 }: {
   calls: Call[];
   heading: string;
-  inspect: (key: string | number) => void;
+  inspect: (call: Call) => void;
+  snapshot?: Snapshot;
   ascending?: boolean;
   local: boolean;
 }) {
@@ -122,8 +126,13 @@ function Timeline({
   const [tool, setTool] = useState("");
   const [order, setOrder] = useState(ascending ? "正序" : "倒序");
   const [count, setCount] = useState(25);
-  const visible = calls.filter(
+  const [picked, pick] = useState("");
+  const [focus, setFocus] = useState("");
+  const pages = useCallPages(snapshot, tool, state, focus);
+  const rows = pages?.items ?? calls;
+  const visible = rows.filter(
     (c) =>
+      (!focus || c.callKey === focus) &&
       (!state || status(c) === state) &&
       (!tool || c.tool === tool) &&
       [c.tool, c.project, c.session, summary(c), title(c), agent(c)]
@@ -133,36 +142,52 @@ function Timeline({
   );
   if (order === "正序") visible.reverse();
   if (order === "输出") visible.sort((a, b) => bytes(b) - bytes(a));
-  const days = calls.length && date(calls[0].at) !== date(calls.at(-1)!.at);
+  // Filtering and paging should not change the date format of a session.
+  const latest = snapshot?.calls[0] ?? rows[0];
+  const earliest = snapshot?.startedAt ?? rows.at(-1)?.at;
+  const days = latest && earliest != null && date(latest.at) !== date(earliest);
+  function reset(key = "") {
+    setState("");
+    setTool("");
+    setQuery("");
+    setFocus(key);
+    setCount(25);
+  }
   return (
     <section className="table">
       <div className="between filters">
         <h2>
-          {heading} <small>{visible.length}</small>
+          {heading} <small>{visible.length}{pages?.nextCursor ? "+" : ""}</small>
         </h2>
         <div className="flex">
           <label className="search flex">
             <Search size={15} />
             <input
               type="search"
-              placeholder="搜索调用或会话"
+              placeholder={pages ? "搜索已加载调用" : "搜索调用或会话"}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
-          <select value={tool} aria-label="按工具筛选" onChange={(e) => setTool(e.target.value)}>
+          <select value={tool} aria-label="按工具筛选" onChange={(e) => { setFocus(""); setTool(e.target.value); }}>
             <option value="">全部工具</option>
-            {tools(calls).map(([c]) => (
-              <option key={c.tool}>{c.tool}</option>
+            {(snapshot?.tools ?? tools(calls).map(([c]) => c.tool)).map((name) => (
+              <option key={name}>{name}</option>
             ))}
           </select>
-          <select value={state} aria-label="按状态筛选" onChange={(e) => setState(e.target.value)}>
+          <select value={state} aria-label="按状态筛选" onChange={(e) => { setFocus(""); setState(e.target.value); }}>
             <option value="">全部状态</option>
             <option>失败</option>
             <option>成功</option>
             <option>未知</option>
             {local && <option>未完成</option>}
           </select>
+          {snapshot && (state || tool || focus || query) && (
+            <button onClick={() => reset()}>全部调用</button>
+          )}
+          {snapshot && picked && !focus && !visible.some((c) => c.callKey === picked) && (
+            <button onClick={() => reset(picked)}>定位已选调用</button>
+          )}
         </div>
       </div>
       <div className="scroll">
@@ -193,8 +218,9 @@ function Timeline({
             </tr>
           </thead>
           <tbody>
-            {visible.slice(0, count).map((c) => (
-              <tr key={callKey(c)} onClick={() => inspect(callKey(c))}>
+            {(pages ? visible : visible.slice(0, count)).map((c) => (
+              <tr key={callKey(c)} aria-selected={!!picked && picked === c.callKey}
+                onClick={() => { pick(c.callKey ?? ""); inspect(c); }}>
                 <td>
                   {days ? date(c.at).slice(5) + " " : ""}
                   {time(c.at)}
@@ -221,8 +247,19 @@ function Timeline({
           </tbody>
         </table>
       </div>
-      {!visible.length && <div className="empty">没有符合条件的调用</div>}
-      {visible.length > count && (
+      {pages?.error && (
+        <div role="alert" className="index-status retry">
+          {pages.error}{!pages.stale && <button onClick={pages.load}>重试</button>}
+        </div>
+      )}
+      {pages?.busy && <div className="empty">正在加载调用…</div>}
+      {!visible.length && !pages?.busy && !pages?.error && (
+        <div className="empty">{pages?.nextCursor ? "已加载的调用中没有匹配项" : "没有符合条件的调用"}</div>
+      )}
+      {pages?.nextCursor && !pages.error && (
+        <button className="more" disabled={pages.busy} onClick={pages.load}>加载更多</button>
+      )}
+      {!pages && visible.length > count && (
         <button className="more" onClick={() => setCount(count + 25)}>
           加载更多
         </button>
@@ -237,7 +274,8 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
   const index = useIndexStatus(data);
   const [tool, setTool] = useState("");
   const [info, setInfo] = useState(false);
-  const [inspected, inspect] = useState<string | number>();
+  const [inspected, setInspected] = useState<{ call: Call; snapshot: Snapshot }>();
+  const inspect = (call?: Call) => setInspected(call && { call, snapshot: data });
   const [keyword, setKeyword] = useState("");
   const local = data.source === "codex";
   const all = data.calls;
@@ -267,7 +305,9 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
     : groups.map(({ head, calls }) => ({ head, count: calls.length, failed: failures(calls) }));
   const selected = groups.find(({ head }) => sessionKey(head) === session);
   const active = selected?.calls || (tool ? calls.filter((c) => c.tool === tool) : calls);
-  const current = all.find((c) => callKey(c) === inspected);
+  const current = inspected?.snapshot === data
+    ? inspected.call
+    : inspected && all.find((c) => callKey(c) === callKey(inspected.call));
   const go = (p: number, s = "", t = "", scope = project) => {
     const head = s && (sessions.find(({ head }) => sessionKey(head) === s)?.head ?? selected?.head);
     navigate(p, scope, s, head ? projectKey(head) : "");
@@ -278,7 +318,8 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
   };
   const openSession = (key: string) => go(1, key);
   const opening = selected?.points[0];
-  const first = opening && opening.at < (active.at(-1)?.at ?? Infinity) ? opening : active.at(-1);
+  const oldest = data.startedAt == null ? active.at(-1) : { at: data.startedAt };
+  const first = opening && opening.at < (oldest?.at ?? Infinity) ? opening : oldest;
   const last = selected?.head ?? active[0];
   const viewTitle = selected ? title(selected.head) : tool || pages[page];
   return (
@@ -534,7 +575,7 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
                   >
                     <UsageReview points={selected.points} snapshot={data} />
                   </TraceContext.Provider>
-                  <FileReview calls={selected.calls} />
+                  <FileReview calls={data.edits ?? selected.calls} />
                 </div>
               )}
               <Timeline
@@ -542,7 +583,8 @@ function Board({ dashboard }: { dashboard: ReturnType<typeof useDashboard> }) {
                 key={session + tool}
                 calls={active}
                 heading={selected ? "会话时间线" : "工具调用"}
-                ascending={!!selected}
+                snapshot={indexed && selected ? data : undefined}
+                ascending={!!selected && !indexed}
                 inspect={inspect}
               />
             </>

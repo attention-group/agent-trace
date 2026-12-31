@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"sync"
 )
 
 // Analysis gets the same deduplicated rows and recorded order as /api/calls,
@@ -17,6 +18,9 @@ type sessionData struct {
 	lastActivity int64
 	calls        []*Call
 	points       []*sessionObservation
+
+	versionOnce sync.Once
+	version     string
 }
 
 // Publish only after a successful walk. The snapshot contains committed batches
@@ -47,27 +51,42 @@ func (s *sessionReader) publish(snap sessionSnapshot) {
 	s.listing = listSessions(s.published, snap.Skipped)
 }
 
-func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey string) ([]Call, []sessionObservation, error) {
+// Published rows are immutable. A reader can retain its generation while a
+// subsequent refresh replaces the map.
+func (s *sessionReader) lookupSession(ctx context.Context, projectID, sessionKey string) (*sessionData, error) {
 	if s == nil || s.index == nil {
-		return nil, nil, errIndexUnavailable
+		return nil, errIndexUnavailable
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if s.published == nil {
-		return nil, nil, errIndexUnavailable
+		return nil, errIndexUnavailable
 	}
 	d := s.published[sessionKeys{ProjectID: projectID, SessionKey: sessionKey}]
 	if d == nil {
 		// A cold reader cannot recover old metadata from a replaced file.
 		// An incomplete scan cannot establish that a session is absent.
 		if s.index.retryable {
-			return nil, nil, errIndexUnavailable
+			return nil, errIndexUnavailable
 		}
-		return nil, nil, sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
+	return d, nil
+}
+
+func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey string) ([]Call, []sessionObservation, error) {
+	d, err := s.lookupSession(ctx, projectID, sessionKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	calls, points := d.copyRows()
+	return calls, points, nil
+}
+
+func (d *sessionData) copyRows() ([]Call, []sessionObservation) {
 	calls := make([]Call, len(d.calls))
 	for i, row := range d.calls {
 		c := *row
@@ -83,7 +102,7 @@ func (s *sessionReader) readSession(ctx context.Context, projectID, sessionKey s
 		p.Input, p.Output, p.Cached = copyValue(p.Input), copyValue(p.Output), copyValue(p.Cached)
 		points[i] = p
 	}
-	return calls, points, nil
+	return calls, points
 }
 
 func copyValue[T any](v *T) *T {

@@ -74,12 +74,21 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 ## 后续索引模式约定
 
-以下接口尚未启用（`GET /api/sessions` 已由 #14 接入，按 projectId 过滤、按最近活动时间和 sessionKey 倒序分页，列表契约以该 PR 为准）。旧模式查询新会话列表返回 404，服务故障返回 5xx。时间采用 Unix 毫秒，范围为左闭右开，页面按本地时间显示。状态区分成功、失败、未知、未完成。缺失量为 null，实测零保留 0。
+以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
-- `GET /api/sessions` 按 projectId 过滤，按最近活动时间和 sessionKey 倒序。`GET /api/sessions/{id}/calls` 按开始时间和 callKey 倒序，支持 tool、status 和 callKey。两者返回 `{items, nextCursor}`，limit 默认 25、上限 100，末页游标为 null。游标绑定筛选范围，数据变化时可要求刷新。
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
 - `GET /api/learning/candidates` 按需建立临时索引。`POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
+
+## D06 调用分页与时间线
+
+显式索引模式下，`GET /api/sessions/{id}/calls?projectId=…` 读取已发布的单会话调用，路径中的 `id` 为 `sessionKey`。项目和会话必须同时匹配。请求不扫描日志，响应禁止缓存。旧模式不注册此路由。
+
+- 返回 `{items, nextCursor}`，按开始时间和 `callKey` 倒序排列。`limit` 默认为 25，可选 1 至 100，末页的 `nextCursor` 为 null。
+- 可组合 `tool`、`status` 和 `callKey` 精确筛选。状态取 `success`、`failed`、`unknown` 或 `pending`，未完成优先于结果状态。当前会话没有对应调用时返回空数组。筛选和翻页不改变整段会话统计。
+- 续页将 `nextCursor` 作为 `cursor` 原样传回。无效参数、复用其他项目、会话或筛选条件的游标返回 400。调用数据发生变化（包括补写完成状态）时旧游标返回 409，应刷新会话后从首页重新加载。查无该会话返回 404，索引不可用、尚未发布快照或扫描中断且查无匹配时返回 503。
+
+`GET /api/sessions/{id}/snapshot?projectId=…&view=timeline` 返回同一快照的首批至多 25 条 `calls` 及 `nextCursor`，续页使用上述调用接口。另含整段会话的 `context`、按调用倒序首次出现去重的工具名 `tools`、带文件变更元数据的调用 `edits`（不含补丁正文）及最早调用时间 `startedAt`（无调用时省略）。不传 `view` 仍返回完整调用列表。
 
 ## D05 会话列表与单会话快照
 

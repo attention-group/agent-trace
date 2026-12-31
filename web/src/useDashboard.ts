@@ -75,7 +75,7 @@ export function useDashboard() {
         // A session can be beyond page one, and an incomplete scan can omit
         // its project. Only a confirmed detail 404 should clear the selection.
         const response = await fetch(
-          "/api/sessions/" + encodeURIComponent(session) + "/snapshot?projectId=" + encodeURIComponent(projectId),
+          "/api/sessions/" + encodeURIComponent(session) + "/snapshot?view=timeline&projectId=" + encodeURIComponent(projectId),
           { signal },
         );
         if (signal.aborted) return;

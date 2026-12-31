@@ -44,6 +44,10 @@ export type Call = SessionKeys & {
 };
 
 export type Snapshot = {
+  nextCursor?: string | null;
+  edits?: Call[];
+  tools?: string[];
+  startedAt?: number;
   context?: Observation[];
   source?: "codex";
   skipped?: number;

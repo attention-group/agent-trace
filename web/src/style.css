@@ -536,6 +536,7 @@ th button {
 tbody tr {
   cursor: pointer;
 }
+tbody tr[aria-selected="true"],
 tbody tr:hover {
   background: #f6fbfa;
 }

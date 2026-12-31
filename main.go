@@ -121,6 +121,7 @@ func registerTraceRoutes(mux *http.ServeMux, db *sql.DB, sessions *sessionReader
 		mux.HandleFunc("POST /api/changes/{id}/{index}", sessions.serveDiff)
 		if sessions.index != nil {
 			mux.HandleFunc("GET /api/sessions", sessions.serveSessions)
+			mux.HandleFunc("GET /api/sessions/{id}/calls", sessions.serveSessionCalls)
 			mux.HandleFunc("GET /api/sessions/{id}/snapshot", sessions.serveSessionSnapshot)
 		}
 	}
