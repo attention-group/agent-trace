@@ -803,6 +803,42 @@ test("selection helpers dedupe picks and narrow payloads to listed snippets", ()
   assert.deepEqual(toggleSession(picked, sessions[0], false), []);
 });
 
+test("selection helpers keep S1 and S2 after excluding S3 and drop picks from an earlier project", () => {
+  const sessions = [
+    { projectId: "p-shop", sessionKey: "sk-s1", snippets: [{ id: "s1-a" }, { id: "s1-b" }] },
+    { projectId: "p-shop", sessionKey: "sk-s2", snippets: [{ id: "s2-a" }] },
+    { projectId: "p-notes", sessionKey: "sk-s3", snippets: [{ id: "s3-a" }] },
+  ];
+  let picked = toggleSession([], sessions[0], true);
+  picked = toggleSession(picked, sessions[1], true);
+  picked = toggleSession(picked, sessions[2], true);
+  assert.deepEqual(summarizeSelection(picked, sessions), { sessions: 3, snippets: 4 });
+  assert.equal(sessionPickState(picked, sessions[2]), "all");
+
+  // Excluding S3's only snippet leaves S1 and S2; S3 no longer counts or travels.
+  picked = toggleSnippet(picked, "s3-a", false);
+  assert.deepEqual(summarizeSelection(picked, sessions), { sessions: 2, snippets: 3 });
+  assert.equal(sessionPickState(picked, sessions[2]), "none");
+  assert.deepEqual(
+    buildLearningSelection(picked, sessions, { from: 10, to: 20 }).items,
+    [
+      { projectId: "p-shop", sessionKey: "sk-s1", snippetId: "s1-a" },
+      { projectId: "p-shop", sessionKey: "sk-s1", snippetId: "s1-b" },
+      { projectId: "p-shop", sessionKey: "sk-s2", snippetId: "s2-a" },
+    ],
+  );
+
+  // The shop list no longer lists S3, so a leftover S3 pick neither counts nor travels.
+  const shop = sessions.filter((session) => session.projectId === "p-shop");
+  assert.deepEqual(summarizeSelection(["s1-a", "s3-a"], shop), { sessions: 1, snippets: 1 });
+  assert.deepEqual(buildLearningSelection(["s1-a", "s3-a"], shop, { from: 10, to: 20 }).items, [
+    { projectId: "p-shop", sessionKey: "sk-s1", snippetId: "s1-a" },
+  ]);
+  // Only stale picks left over from the previous project leave nothing to preview.
+  assert.deepEqual(summarizeSelection(["s3-a"], shop), { sessions: 0, snippets: 0 });
+  assert.deepEqual(buildLearningSelection(["s3-a"], shop, { from: 10, to: 20 }).items, []);
+});
+
 test("learn page: sessions can be picked across projects and one snippet excluded", { timeout: 45000 }, async (t) => {
   const files = {
     "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
@@ -889,5 +925,73 @@ test("learn page: sessions can be picked across projects and one snippet exclude
   for (const forbidden of ["shop question never shown", "shop answer never shown", "notes question never shown"]) {
     assert.ok(!body.includes(forbidden), `page should not show ${forbidden}`);
   }
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: switching projects clears picked sessions and ready state", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "shop question", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "shop answer", turn: 1 },
+    ]),
+    "notes.jsonl": rolloutLines("notes-session", "/synthetic/notes", [
+      { at: "2026-03-02T03:00:00Z", role: "user", text: "notes question", turn: 1 },
+    ]),
+  };
+  const { p, errors, requests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+  );
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+
+  const summary = p.locator(".learn-selection-summary");
+  const continueButton = p.locator(".learn-continue");
+  const clearButton = p.locator(".learn-clear");
+  const shopRow = p.locator(".learn-candidate").filter({ hasText: "shop" });
+  const notesRow = p.locator(".learn-candidate").filter({ hasText: "notes" });
+
+  // Pick across both projects, exclude one snippet and open the ready notice.
+  await shopRow.locator(".learn-session-check").check();
+  await shopRow.getByRole("button", { name: "展开片段" }).click();
+  await shopRow.locator(".learn-snippet-check").nth(1).uncheck();
+  await notesRow.locator(".learn-session-check").check();
+  assert.match(await summary.innerText(), /已选 2 个会话 · 2 个片段/);
+  await continueButton.click();
+  await p.locator(".learn-selection-ready").waitFor();
+  assert.match(await p.locator(".learn-selection-ready").innerText(), /选区已就绪：2 个会话 · 2 个片段/);
+
+  // Switching projects drops the picks, expanded rows and ready notice together.
+  await p.getByLabel("切换项目").selectOption({ label: "shop" });
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).waitFor();
+  assert.equal(requests.length, 2);
+  assert.equal(await p.locator(".learn-candidate").count(), 1);
+  assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+  assert.equal(await p.locator(".learn-selection-empty").count(), 1);
+  assert.equal(await continueButton.isDisabled(), true);
+  assert.equal(await clearButton.isDisabled(), true);
+  assert.equal(await p.locator(".learn-snippet").count(), 0);
+  assert.equal(await shopRow.locator(".learn-session-check").isChecked(), false);
+  assert.equal(await p.locator(".learn-candidate").filter({ hasText: "notes" }).count(), 0);
+
+  // A fresh pick in the filtered list is dropped again when returning to all projects.
+  await shopRow.locator(".learn-session-check").check();
+  assert.match(await summary.innerText(), /已选 1 个会话 · 2 个片段/);
+  await continueButton.click();
+  await p.locator(".learn-selection-ready").waitFor();
+  await p.getByLabel("切换项目").selectOption({ label: "全部项目" });
+  await p.locator(".learn-candidate").filter({ hasText: "notes" }).waitFor();
+  assert.equal(requests.length, 3);
+  assert.equal(await p.locator(".learn-candidate").count(), 2);
+  assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+  assert.equal(await continueButton.isDisabled(), true);
+  assert.equal(await clearButton.isDisabled(), true);
   assert.deepEqual(errors, []);
 });
