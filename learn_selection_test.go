@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -145,6 +146,72 @@ func TestValidateLearningSelectionRejectsOutOfRangePicks(t *testing.T) {
 				t.Fatalf("rejected selection leaked allowed items: %+v", got)
 			}
 		})
+	}
+}
+
+// A rejection names only the offending item index: snippet IDs, session keys
+// and project IDs from a stale or forged page are never echoed back.
+func TestValidateLearningSelectionErrorHidesRejectedPick(t *testing.T) {
+	_, err := validateLearningSelection(selectionFixture(), learningSelection{
+		From: 500,
+		To:   3000,
+		Items: []learningSelectionItem{
+			shopPick(learningSelectionItem{SessionKey: "sk-a", SnippetID: "a1"}),
+			{ProjectID: "p-secret", SessionKey: "sk-secret", SnippetID: "snippet-secret"},
+		},
+	})
+	if !errors.Is(err, ErrLearningSelectionOutOfRange) {
+		t.Fatalf("err = %v, want ErrLearningSelectionOutOfRange", err)
+	}
+	if !strings.Contains(err.Error(), "item 1") {
+		t.Fatalf("err = %q, want index of the rejected item", err)
+	}
+	for _, secret := range []string{"p-secret", "sk-secret", "snippet-secret", "p-shop", "sk-a", "a1"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("err %q echoes pick detail %q", err, secret)
+		}
+	}
+}
+
+// Switching project narrows the allowed positions to that project; a pick
+// from the previous project is rejected instead of slipping into the preview.
+func TestValidateLearningSelectionRejectsPickFromSwitchedProject(t *testing.T) {
+	var shopOnly []learningPosition
+	for _, p := range selectionFixture() {
+		if p.ProjectID == "p-shop" {
+			shopOnly = append(shopOnly, p)
+		}
+	}
+	got, err := validateLearningSelection(shopOnly, learningSelection{
+		From: 500,
+		To:   3000,
+		Items: []learningSelectionItem{
+			shopPick(learningSelectionItem{SessionKey: "sk-a", SnippetID: "a1"}),
+			{ProjectID: "p-notes", SessionKey: "sk-n", SnippetID: "n1"},
+		},
+	})
+	if !errors.Is(err, ErrLearningSelectionOutOfRange) {
+		t.Fatalf("err = %v, want ErrLearningSelectionOutOfRange", err)
+	}
+	if !strings.Contains(err.Error(), "item 1") {
+		t.Fatalf("err = %q, want rejected index 1", err)
+	}
+	if len(got.Items) != 0 || got.Sessions != nil {
+		t.Fatalf("rejected selection leaked allowed items: %+v", got)
+	}
+	// The remaining shop pick on its own still validates against the filtered set.
+	got, err = validateLearningSelection(shopOnly, learningSelection{
+		From: 500,
+		To:   3000,
+		Items: []learningSelectionItem{
+			shopPick(learningSelectionItem{SessionKey: "sk-a", SnippetID: "a1"}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("shop pick rejected after project switch: %v", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].SnippetID != "a1" || len(got.Sessions) != 1 || got.Sessions[0] != "sk-a" {
+		t.Fatalf("filtered allowed set = %+v", got)
 	}
 }
 

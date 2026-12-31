@@ -77,7 +77,7 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
-- `POST /api/learning/preview` 返回临时 previewId 和脱敏片段。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
+- `POST /api/learning/preview` 计划在 D08 接入，返回临时 previewId 和脱敏片段；目前页面只构造并统计选区，尚未发出 HTTP 请求。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
 
 ## D06 调用分页与时间线
@@ -128,7 +128,7 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 - 每个片段必须命中该窗口下的候选位置，且位置的 `projectId`、`sessionKey` 与提交值都一致；项目不符、缺少项目、会话不符、时间不在 `[from, to)` 内或片段 ID 不存在都返回 `ErrLearningSelectionOutOfRange`，错误里只带被拒条目的序号，不回显片段、会话或项目。
 - 重复提交的同一片段只保留一次；返回的 `Items` 按消息时间、`sessionKey`、片段 ID 排序，`Sessions` 为同序去重后的会话键。
 
-页面行为：切换范围、重新查询、切换项目、候选读取失败或跨本地午夜丢弃候选时，选区、展开的行和就绪提示一起清空，不保留上一批材料的选择；空选区时「下一步：预览所选片段」和「清空选择」不可用并提示至少勾选一个片段；选中统计只计当前列表内的片段。`POST /api/learning/preview` 接收同一选区结构做回读。
+页面行为：切换范围、重新查询、切换项目、候选读取失败或跨本地午夜丢弃候选时，选区、展开的行和就绪提示一起清空，不保留上一批材料的选择；空选区时「下一步：预览所选片段」和「清空选择」不可用并提示至少勾选一个片段；选中统计只计当前列表内的片段。「下一步：预览所选片段」目前只在页面内校验选区并显示就绪统计，不发请求；`POST /api/learning/preview` 计划在 D08 接入并接收同一选区结构做回读与来源变更校验。
 
 冒烟（合成数据，隔离 `HOME`、`CODEX_HOME`）：
 
