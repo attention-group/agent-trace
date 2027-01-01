@@ -135,7 +135,6 @@ func (r *rollout) matchesPrefix(f io.ReaderAt) bool {
 }
 
 func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, f io.ReaderAt) error {
-	db := s.index.db
 	// A rewrite can grow the file too. Verify the committed bytes without
 	// parsing them again before treating the new suffix as an append.
 	// A previous scan may have advanced the shared running hash before a
@@ -154,7 +153,7 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, f
 		if b == nil {
 			return nil
 		}
-		if err := b.commit(ctx, db, source); err != nil {
+		if err := b.commit(ctx, s.index, source); err != nil {
 			return err
 		}
 		b.rebuilt = b.rebuilt || b.rebuild
@@ -206,8 +205,8 @@ func (s *sessionReader) ingest(ctx context.Context, r *rollout, source string, f
 	return nil
 }
 
-func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) error {
-	tx, err := db.BeginTx(ctx, nil)
+func (b *importBatch) commit(ctx context.Context, index *indexInit, source string) error {
+	tx, err := index.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -265,13 +264,13 @@ func (b *importBatch) commit(ctx context.Context, db *sql.DB, source string) err
 		ON CONFLICT(source_id) DO UPDATE SET prefix_sha256=excluded.prefix_sha256`, source, b.digest[:]); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return index.live.commit(tx)
 }
 
 // Keep the generation counter but invalidate the checkpoint. A file returning
 // at the same path must be imported again with a fresh generation.
-func retireSources(ctx context.Context, db *sql.DB, sources []string) error {
-	tx, err := db.BeginTx(ctx, nil)
+func (index *indexInit) retireSources(ctx context.Context, sources []string) error {
+	tx, err := index.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -287,12 +286,15 @@ func retireSources(ctx context.Context, db *sql.DB, sources []string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return index.live.commit(tx)
 }
 
 // Discard derived rows only for this source. Shared sessions still belong
 // to their other copies, and unrelated projects must remain untouched.
 func invalidateSource(tx *sql.Tx, source string) error {
+	if _, err := tx.Exec(`INSERT INTO notifications(kind,at_ms) VALUES ('reset',?)`, time.Now().UnixMilli()); err != nil {
+		return err
+	}
 	rows, err := tx.Query(`SELECT DISTINCT session_key FROM events
 		WHERE source_id=? AND session_key IS NOT NULL`, source)
 	if err != nil {
@@ -379,9 +381,19 @@ func writeCall(tx *sql.Tx, source, session, id string, c *Call) error {
 		key, source, session, id, c.Tool, c.At, end, status, c.Duration, c.Output); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM tool_calls WHERE call_key=?", key); err != nil {
+	// A copied rollout or repeated event need not change the winning call.
+	result, err := tx.Exec(selectCalls+` WHERE call_key=? ORDER BY status='pending',source_id LIMIT 1
+        ON CONFLICT(call_key) DO UPDATE SET tool=excluded.tool,started_ms=excluded.started_ms,
+        ended_ms=excluded.ended_ms,status=excluded.status,duration_ms=excluded.duration_ms,output_bytes=excluded.output_bytes
+        WHERE (tool,started_ms,ended_ms,status,duration_ms,output_bytes) IS NOT
+              (excluded.tool,excluded.started_ms,excluded.ended_ms,excluded.status,excluded.duration_ms,excluded.output_bytes)`, key)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(selectCalls+" WHERE call_key=?"+preferCompleted, key)
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO notifications(kind,session_key,call_key,at_ms) VALUES ('call',?,?,?)`,
+		session, key, time.Now().UnixMilli())
 	return err
 }

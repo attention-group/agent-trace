@@ -8,6 +8,22 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { mergeProgress } from "./src/liveProgress.ts";
+
+test("mergeProgress consumes updates only on successful refresh and resets on a lower poll", () => {
+  const progress = (seq, retryable = false) => ({ seq, retryable });
+  const initial = mergeProgress(undefined, progress(3), "poll");
+  const polled = mergeProgress(initial, progress(5), "poll");
+  assert.deepEqual(polled, { latest: progress(5), seen: 3 });
+  const failed = mergeProgress(polled, progress(6, true), "refresh");
+  assert.deepEqual(failed, { latest: progress(6, true), seen: 3 });
+  for (const seq of [5, 6]) assert.equal(mergeProgress(failed, progress(seq), "event"), failed);
+  const pushed = mergeProgress(failed, progress(7), "event");
+  assert.deepEqual(pushed, { latest: progress(7), seen: 3 });
+  const refreshed = mergeProgress(pushed, progress(7), "refresh");
+  assert.deepEqual(refreshed, { latest: progress(7), seen: 7 });
+  assert.deepEqual(mergeProgress(refreshed, progress(1), "poll"), { latest: progress(1), seen: 1 });
+});
 
 async function openDashboard(t, args) {
   // Isolate both home paths even if the CLI defaults change.
@@ -289,7 +305,14 @@ test(
     } finally {
       db.close();
     }
+    // Force the background retry to win. Reading status must not start a scan.
+    await p.waitForFunction(async () => {
+      const status = await (await fetch("/api/live/status")).json();
+      return !status.retryable && status.rebuilt === 1;
+    }, undefined, { polling: 100 });
+    const updated = p.waitForResponse(url + "api/index/status");
     await refresh.click();
+    assert.equal((await (await updated).json()).rebuilt, 1);
     await p.getByText(/已重建 1 个文件/).waitFor();
     await view.first().click();
     assert.match(await preview.innerText(), /return user\?\.id/);
@@ -603,4 +626,55 @@ test("indexed patches load once, cancel on session change and respect byte limit
   assert.ok(!patch.includes("�") && Buffer.byteLength(patch.trimEnd()) <= 65536);
   assert.deepEqual(requests, ["POST", "POST", "POST", "POST"]);
   assert.deepEqual(errors, []);
+});
+
+test("live collection counts committed changes and preserves pending updates on disconnect", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  const first = join(logs, "a.jsonl");
+  const second = join(logs, "b.jsonl");
+  const meta = (id) => JSON.stringify({ type: "session_meta", payload: { id, cwd: "/demo/live" } }) + "\n";
+  const line = JSON.stringify({
+    timestamp: "2026-01-02T00:00:01Z", type: "response_item",
+    payload: { type: "function_call", name: "exec_command", call_id: "x", arguments: "private-synthetic-command" },
+  }) + "\n";
+  await writeFile(first, meta("one"));
+  await writeFile(second, meta("two"));
+  await p.goto(url);
+  await p.getByRole("button", { name: "实时采集" }).click();
+  await p.getByText("采集中", { exact: true }).waitFor();
+  const pending = p.locator("section").filter({ hasText: "待更新" }).locator(".number");
+  const progress = p.locator("section").filter({ hasText: "已提交记录" });
+  assert.equal(await pending.innerText(), "0 次");
+  await appendFile(first, line.slice(0, 50));
+  await appendFile(second, line);
+  await progress.getByText(/待补全 1 条/).waitFor();
+  assert.equal(await pending.innerText(), "1 次");
+  assert.equal(await progress.locator(".number").innerText(), "3 条");
+  await appendFile(first, line.slice(50));
+  await pending.filter({ hasText: /^2 次$/ }).waitFor();
+  assert.equal(await progress.locator(".number").innerText(), "4 条");
+
+  const refresh = p.getByRole("button", { name: "刷新", exact: true });
+  await p.route("**/api/live/status?refresh=1", (route) => route.fulfill({ status: 503 }), { times: 1 });
+  await refresh.click();
+  await p.getByText(/连接已断开/).waitFor();
+  assert.equal(await pending.innerText(), "2 次");
+  const success = p.waitForResponse((r) => r.url() === url + "api/live/status?refresh=1" && r.ok());
+  await refresh.click();
+  const response = await success;
+  assert.equal(response.headers()["cache-control"], "no-store");
+  const status = await response.json();
+  assert.equal(status.seq, 2);
+  assert.ok(status.committedAt > 0 && status.lastSuccess >= status.committedAt);
+  assert.ok(!JSON.stringify(status).includes("private-synthetic-command"));
+  await p.getByText("采集中", { exact: true }).waitFor();
+  assert.equal(await pending.innerText(), "0 次");
+  const commit = p.locator("section").filter({ hasText: "最近提交" }).locator("time");
+  assert.equal(await commit.getAttribute("datetime"), new Date(status.committedAt).toISOString());
+  await p.getByRole("button", { name: "会话记录", exact: true }).click();
+  await p.getByRole("table").getByText("one", { exact: true }).waitFor();
+  assert.equal(await p.getByRole("table").getByText("two", { exact: true }).count(), 1);
+  assert.deepEqual(errors, [[503, url + "api/live/status?refresh=1"]]);
 });

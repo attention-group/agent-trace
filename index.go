@@ -12,12 +12,20 @@ type indexInit struct {
 	db        *sql.DB
 	err       error
 	retryable bool
+	live      liveState
 }
 
 func startIndex(path string) *indexInit {
 	i := &indexInit{done: make(chan struct{})}
 	go func() {
 		i.db, i.err = openIndex(path)
+		if i.err == nil {
+			i.err = i.db.QueryRow(`SELECT coalesce(max(seq),0), coalesce((SELECT committed_at FROM live_checkpoint),0) FROM notifications`).Scan(&i.live.Seq, &i.live.CommittedAt)
+			if i.err != nil {
+				i.db.Close()
+				i.db = nil
+			}
+		}
 		close(i.done)
 	}()
 	return i
@@ -43,23 +51,7 @@ func (s *sessionReader) indexStatus() indexStatus {
 	case <-s.index.done:
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		status := indexStatus{Enabled: true, Ready: s.index.err == nil, Failed: s.index.err != nil, Retryable: s.index.retryable}
-		if status.Ready {
-			for _, file := range s.files {
-				if file.resumed {
-					status.Resumed++
-				}
-				if file.rebuilt {
-					status.Rebuilt++
-				}
-				status.Committed += file.committed
-				status.Skipped += file.skipped
-				if file.partial {
-					status.Partial++
-				}
-			}
-		}
-		return status
+		return s.progress()
 	default:
 		return indexStatus{Enabled: true}
 	}
@@ -94,11 +86,14 @@ func initializeSchema(db *sql.DB) error {
 		FROM pragma_application_id, pragma_user_version`).Scan(&app, &version, &objects); err != nil {
 		return err
 	}
-	if app == 0x41545243 && (version == 1 || version == 2) {
+	if app == 0x41545243 && version >= 1 && version <= 3 {
 		// Only accept the definitions written by this version, including constraints.
 		tables := indexTables
-		if version == 2 {
+		if version >= 2 {
 			tables = append(tables, fingerprintTable, sourceCallsTable)
+		}
+		if version == 3 {
+			tables = append(tables, notificationTable, checkpointTable)
 		}
 		for _, ddl := range tables {
 			var found bool
@@ -109,7 +104,7 @@ func initializeSchema(db *sql.DB) error {
 				return errors.New("incomplete or incompatible index")
 			}
 		}
-		if version == 2 {
+		if version == 3 {
 			return tx.Commit()
 		}
 	} else if app != 0 || version != 0 || objects != 0 {
@@ -119,7 +114,12 @@ func initializeSchema(db *sql.DB) error {
 	}
 	// A v1 cursor has no evidence about the bytes at that path. Rebuild it
 	// on first use rather than trusting a digest taken after a replacement.
-	if _, err := tx.Exec(fingerprintTable + "; " + sourceCallsTable + "; PRAGMA user_version = 2;"); err != nil {
+	if version < 2 {
+		if _, err := tx.Exec(fingerprintTable + "; " + sourceCallsTable); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(notificationTable + "; " + checkpointTable + "; PRAGMA user_version = 3;"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -201,3 +201,24 @@ var indexSchema = strings.Join(indexTables, ";\n") + `;
 PRAGMA application_id = 0x41545243;
 PRAGMA user_version = 1;
 `
+
+// Caller holds s.mu after initialization.
+func (s *sessionReader) progress() indexStatus {
+	status := indexStatus{Enabled: true, Ready: s.index.err == nil, Failed: s.index.err != nil, Retryable: s.index.retryable}
+	if status.Ready {
+		for _, file := range s.files {
+			if file.resumed {
+				status.Resumed++
+			}
+			if file.rebuilt {
+				status.Rebuilt++
+			}
+			status.Committed += file.committed
+			status.Skipped += file.skipped
+			if file.partial {
+				status.Partial++
+			}
+		}
+	}
+	return status
+}

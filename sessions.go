@@ -39,6 +39,7 @@ type rollout struct {
 	rebuild                  bool
 	stale                    bool
 	resumed, rebuilt         bool
+	pendingNotice            bool
 	generation               int64
 	committed                int
 	partial                  bool
@@ -104,6 +105,10 @@ type sessionSnapshot struct {
 }
 
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
+	return s.scan(ctx, false)
+}
+
+func (s *sessionReader) scan(ctx context.Context, background bool) (sessionSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.index != nil {
@@ -127,6 +132,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 			if path == s.dir {
 				return err
 			}
+			if s.index != nil && s.index.db != nil {
+				s.index.retryable = true
+			}
 			result.Skipped++
 			return nil
 		}
@@ -142,11 +150,25 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 				return ctx.Err()
 			}
 			result.Skipped++
-			if s.index == nil || s.index.db == nil || s.files[path] == nil {
+			if s.index == nil || s.index.db == nil {
 				return nil
 			}
 			s.index.retryable = true
+			if s.files[path] == nil {
+				return nil
+			}
 			file = s.files[path]
+		} else if s.index != nil && s.index.db != nil && !file.stale {
+			// A background import must survive the next foreground scan. Keep the
+			// displayed notice stable between that scan and the status request,
+			// without rearming it on subsequent background scans.
+			old := s.files[path]
+			if file.rebuilt || file.resumed {
+				file.pendingNotice = background
+			} else if old != nil && (background || old.pendingNotice) {
+				file.resumed, file.rebuilt = old.resumed, old.rebuilt
+				file.pendingNotice = background && old.pendingNotice
+			}
 		}
 		next[path] = file
 		keys := keysForSession("codex", file.root, file.session)
@@ -177,6 +199,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 		return nil
 	})
 	if err != nil {
+		if s.index != nil && ctx.Err() == nil {
+			s.index.retryable = true
+		}
 		return result, err
 	}
 	if s.index != nil && s.index.db != nil {
@@ -191,7 +216,7 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 			}
 		}
 		if len(removed) != 0 {
-			if err := retireSources(ctx, s.index.db, removed); err != nil {
+			if err := s.index.retireSources(ctx, removed); err != nil {
 				s.index.retryable = true
 				return result, err
 			}
@@ -212,6 +237,9 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 	})
 	if s.index != nil && s.index.db != nil {
 		s.publish(result)
+		if !s.index.retryable {
+			s.index.live.LastSuccess = time.Now().UnixMilli()
+		}
 	}
 	return result, nil
 }
