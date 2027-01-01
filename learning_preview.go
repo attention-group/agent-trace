@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -129,8 +130,9 @@ type learningPreviewHit struct {
 }
 
 // buildLearningPreviewHits walks the session directory the same way the
-// candidates query does, but keeps the line location and text for the
-// positions it finds. Nothing is cached between requests.
+// candidates query does, but keeps only the line location metadata for the
+// positions it finds. Message text is never retained here; selected lines are
+// re-read and verified before redaction. Nothing is cached between requests.
 func buildLearningPreviewHits(ctx context.Context, dir string) (map[string]learningPreviewHit, error) {
 	hits := map[string]learningPreviewHit{}
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
@@ -166,81 +168,131 @@ func buildLearningPreviewHits(ctx context.Context, dir string) (map[string]learn
 	return hits, nil
 }
 
-// verifyLearningPreviewHit re-reads the exact line from disk and checks its
-// digest, then rebuilds the snippet ID from the parsed message. A replaced or
-// rewritten source fails here even if a snippet ID happened to be reused.
-func verifyLearningPreviewHit(hit learningPreviewHit) error {
+// verifyLearningPreviewHit re-reads the exact line from disk, checks the
+// opened file identity and digest, then rebuilds the snippet ID from the
+// parsed message and returns the verified text. A replaced or rewritten source
+// fails here even if a snippet ID happened to be reused.
+func verifyLearningPreviewHit(hit learningPreviewHit) (string, error) {
 	f, err := os.Open(hit.Source.Path)
 	if err != nil {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || hit.Source.Info == nil || !os.SameFile(hit.Source.Info, info) {
+		return "", ErrLearningSourceChanged
+	}
 	if hit.Source.Size <= 0 || hit.Source.Offset < 0 {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	line := make([]byte, hit.Source.Size)
 	if _, err := f.ReadAt(line, hit.Source.Offset); err != nil {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	raw := sha256.Sum256(line)
 	if hex.EncodeToString(raw[:]) != hit.Source.Digest {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	var e learningLine
 	if json.Unmarshal(line, &e) != nil {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	text := messageText(e.Payload.Content)
 	if strings.TrimSpace(text) == "" {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	digest := sha256.Sum256([]byte(text))
 	p := hit.Position
 	want := stableKey("snippet", p.SessionKey, strconv.Itoa(p.Turn), strconv.FormatInt(p.At, 10), p.Role, hex.EncodeToString(digest[:]))
 	if want != p.SnippetID {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
 	at, err := time.Parse(time.RFC3339Nano, e.Timestamp)
 	if err != nil || at.UnixMilli() != p.At {
-		return ErrLearningSourceChanged
+		return "", ErrLearningSourceChanged
 	}
-	return nil
+	return text, nil
 }
 
 var (
-	learningFencePattern = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
-	learningKeyPatterns  = []*regexp.Regexp{
+	learningFencePattern           = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
+	learningPrivateKeyBlockPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	learningPrivateKeyStart        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	learningPrivateKeyEnd          = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	learningPatchStart             = regexp.MustCompile(`^\s*\*\*\* Begin Patch\b`)
+	learningPatchEnd               = regexp.MustCompile(`^\s*\*\*\* End Patch\b`)
+	learningKeyPatterns            = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
 		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`),
 		regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{8,}\b`),
 		regexp.MustCompile(`\bAKIA[0-9A-Z]{12,}\b`),
 		regexp.MustCompile(`(?i)\b(api[_-]?key|token|secret|password|passwd|authorization)\s*[:=]\s*["']?[^\s"',;]{4,}["']?`),
-		regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
 	}
-	learningDiffHeadPattern = regexp.MustCompile(`^(diff --git |@@ |--- [ab]/|\+\+\+ [ab]/)`)
-	learningCommandPattern  = regexp.MustCompile(`^(Exit code:|Process exited with code|Command output:|\$ )`)
+	learningDiffHeadPattern   = regexp.MustCompile(`^(diff --git |@@ |--- [ab]/|\+\+\+ [ab]/)`)
+	learningCommandPattern    = regexp.MustCompile(`^(Exit code:|Process exited with code|\$ )`)
+	learningCommandOutputHead = regexp.MustCompile(`^Command output:`)
 )
 
 // redactLearningText drops content that must not reach a preview: fenced code
-// blocks (which can hold complete patches or command output), unified diff
-// hunks, command result lines and common credential shapes. It reports whether
-// anything was removed or replaced.
+// blocks (complete or unclosed), private key blocks and native patch blocks
+// (unclosed ones are hidden to the end), multi-line command output until the
+// next blank line, unified diff hunks, single-line command result markers and
+// common credential shapes. It reports whether anything was removed or
+// replaced.
 func redactLearningText(text string) (string, bool) {
 	changed := false
 	cleaned := learningFencePattern.ReplaceAllStringFunc(text, func(string) string {
 		changed = true
 		return "[已移除代码块]"
 	})
+	cleaned = learningPrivateKeyBlockPattern.ReplaceAllStringFunc(cleaned, func(string) string {
+		changed = true
+		return "[已移除凭据]"
+	})
 	lines := strings.Split(cleaned, "\n")
 	out := make([]string, 0, len(lines))
-	inDiff := false
+	appendMarker := func(marker string) {
+		if len(out) == 0 || out[len(out)-1] != marker {
+			out = append(out, marker)
+		}
+	}
+	inFence, inKey, inPatch, inCommand, inDiff := false, false, false, false, false
 	for _, line := range lines {
+		if inFence {
+			changed = true
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				inFence = false
+			}
+			continue
+		}
+		if inKey {
+			changed = true
+			if learningPrivateKeyEnd.MatchString(line) {
+				inKey = false
+			}
+			continue
+		}
+		if inPatch {
+			changed = true
+			if learningPatchEnd.MatchString(line) {
+				inPatch = false
+			}
+			continue
+		}
+		if inCommand {
+			if strings.TrimSpace(line) == "" {
+				inCommand = false
+				out = append(out, line)
+				continue
+			}
+			changed = true
+			continue
+		}
 		if learningDiffHeadPattern.MatchString(line) {
 			inDiff = true
 			changed = true
-			if len(out) == 0 || out[len(out)-1] != "[已移除补丁]" {
-				out = append(out, "[已移除补丁]")
-			}
+			appendMarker("[已移除补丁]")
 			continue
 		}
 		if inDiff {
@@ -250,9 +302,38 @@ func redactLearningText(text string) (string, bool) {
 			}
 			inDiff = false
 		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			changed = true
+			inFence = true
+			appendMarker("[已移除代码块]")
+			continue
+		}
+		if learningPrivateKeyStart.MatchString(line) {
+			changed = true
+			if !learningPrivateKeyEnd.MatchString(line) {
+				inKey = true
+			}
+			appendMarker("[已移除凭据]")
+			continue
+		}
+		if learningPatchStart.MatchString(line) {
+			changed = true
+			if !learningPatchEnd.MatchString(line) {
+				inPatch = true
+			}
+			appendMarker("[已移除补丁]")
+			continue
+		}
+		if learningCommandOutputHead.MatchString(line) {
+			changed = true
+			inCommand = true
+			appendMarker("[已移除命令结果]")
+			continue
+		}
 		if learningCommandPattern.MatchString(line) {
 			changed = true
-			out = append(out, "[已移除命令结果]")
+			appendMarker("[已移除命令结果]")
 			continue
 		}
 		current := line
@@ -319,10 +400,11 @@ func buildLearningPreview(ctx context.Context, dir string, sel learningSelection
 		if !ok || hit.Position.ProjectID != p.ProjectID || hit.Position.SessionKey != p.SessionKey {
 			return learningPreviewResponse{}, ErrLearningSourceChanged
 		}
-		if err := verifyLearningPreviewHit(hit); err != nil {
+		raw, err := verifyLearningPreviewHit(hit)
+		if err != nil {
 			return learningPreviewResponse{}, err
 		}
-		text, redacted := redactLearningText(hit.Source.Text)
+		text, redacted := redactLearningText(raw)
 		text, truncated := truncateLearningText(text, learningPreviewRunes)
 		snippets = append(snippets, learningPreviewSnippet{
 			ProjectID:   p.ProjectID,
@@ -372,7 +454,7 @@ func serveLearningPreview(w http.ResponseWriter, r *http.Request, sessions *sess
 		return
 	}
 	var extra any
-	if decoder.Decode(&extra) == nil {
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		fail(http.StatusBadRequest, "", "invalid selection payload")
 		return
 	}

@@ -107,14 +107,15 @@ func messageText(raw json.RawMessage) string {
 // the cwd is resolved from the whole file first: a rollout can place its
 // first turn_context cwd after the first message, and every message in the
 // file must still land in the same project and session.
-// learningLineSource records where a selected message came from so the
-// preview can check the file and line digest again before returning text.
+// learningLineSource records where a message came from so the preview can
+// check the file identity and the line digest again before reading its text.
+// Scanning keeps only this metadata, never the message body.
 type learningLineSource struct {
 	Path   string
 	Offset int64
 	Size   int64
 	Digest string
-	Text   string
+	Info   fs.FileInfo
 }
 
 func scanLearningFile(ctx context.Context, path string, visit func(learningPosition)) error {
@@ -124,21 +125,25 @@ func scanLearningFile(ctx context.Context, path string, visit func(learningPosit
 	return err
 }
 
-// scanLearningFileDetailed is scanLearningFile plus the raw line location and
-// message text, used only by the preview read path.
+// scanLearningFileDetailed is scanLearningFile plus the raw line location
+// metadata. Callers that need text re-read the selected line after checking
+// the file identity and digest.
 func scanLearningFileDetailed(ctx context.Context, path string, visit func(learningPosition, learningLineSource)) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
 	reader := bufio.NewReaderSize(f, 64<<10)
 	type pendingMessage struct {
 		at     int64
 		turn   int
 		role   string
 		digest string
-		text   string
 		source learningLineSource
 	}
 	var session, root, turnID string
@@ -195,8 +200,7 @@ func scanLearningFileDetailed(ctx context.Context, path string, visit func(learn
 				turn:   turn,
 				role:   p.Role,
 				digest: hex.EncodeToString(digest[:]),
-				text:   text,
-				source: learningLineSource{Path: path, Offset: lineOffset, Size: size, Digest: hex.EncodeToString(raw[:]), Text: text},
+				source: learningLineSource{Path: path, Offset: lineOffset, Size: size, Digest: hex.EncodeToString(raw[:]), Info: info},
 			})
 		}
 		return nil

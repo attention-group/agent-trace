@@ -140,15 +140,15 @@ node --test web/learn.test.mjs
 
 ## D08 学习预览
 
-`POST /api/learning/preview` 接收与 D07 选区相同的请求体 `{from, to, items}`，仅回读已选中的问答消息，不扫描其他会话正文、不写 SQLite 或运行日志、不调用外部模型。响应禁止缓存。
+`POST /api/learning/preview` 接收与 D07 选区相同的请求体 `{from, to, items}`，只回读已选中的问答消息并脱敏，不写 SQLite 或运行日志、不调用外部模型。响应禁止缓存。
 
 服务端流程：
 
-- 先按 D06 相同规则重新列出当前会话目录中的消息位置，再用 `validateLearningSelection` 校验窗口、项目、会话和片段 ID；空选区、非法窗口或畸形请求体（含未知字段、超过 1 MiB）返回 400。
+- 先按 D06 相同规则重新列出当前会话目录中的消息位置，用于校验选区；扫描期间只保留路径、偏移、行大小、行摘要和文件身份等定位元数据，不在内存保留任何会话的消息正文（包括未选中的会话），再按内容摘要生成片段 ID。选区校验使用 `validateLearningSelection`；空选区、非法窗口、畸形请求体（含未知字段、超过 1 MiB）以及合法 JSON 后的多余数据或超限空白都返回 400。
 - 越界、伪造或已不存在的片段 ID，项目或会话不符，以及来源文件被替换、改写后旧片段 ID 不再命中，均返回 409 与 `{"error": "...", "code": "reselect"}`，错误不回显片段、会话或项目标识。
-- 对每个选中的片段重新打开来源文件，按偏移读取原行并核对行摘要，再按解析出的消息重算片段 ID；任一步不一致都返回 409。
-- 返回前移除敏感内容：围栏代码块（含完整补丁或命令输出）、unified diff 片段、`Exit code:` 等命令结果行以及常见凭据样式（`sk-`、`ghp_`、AWS Key、`Bearer`、`token=`/`password=`/`api_key=`、私钥块）替换为「[已移除…]」标记；单条文本超过 2000 字符时截断并标记。
-- 仅在本进程内存中保存选择摘要、窗口和脱敏片段，有效期 10 分钟、最多 64 条；响应返回临时 `previewId`、`selectionDigest`、`sessions`、`snippets`（含 `projectId`、`projectName`、`sessionKey`、`snippetId`、`at`、`turn`、`role`、`text`、`redacted`、`truncated`）、`target: "offline-mock"` 与 `modelCalls: 0`。响应不包含来源路径、行偏移、原始差异或未脱敏正文。
+- 对每个选中的片段重新打开来源文件，核对打开文件的身份（与扫描时是同一文件）并按偏移读取原行复核行摘要，再按解析出的消息重算片段 ID；任一步不一致都返回 409。只有复核通过的文本才会进入脱敏步骤。
+- 返回前移除敏感内容：围栏代码块（已闭合或未闭合）、私钥块（`-----BEGIN … PRIVATE KEY-----` 到结束标记，未闭合时隐藏到文本末尾）、原生补丁块（`*** Begin Patch` 到 `*** End Patch`，未闭合同样隐藏到末尾）、`Command output:` 起始的多行命令结果（隐藏到下一个空行，块外问答保留）、unified diff 片段、`Exit code:` 等命令结果行以及常见凭据样式（`sk-`、`ghp_`、AWS Key、`Bearer`、`token=`/`password=`/`api_key=`）替换为「[已移除…]」标记；单条文本超过 2000 字符时截断并标记。
+- 仅在本进程内存中保存选择摘要、窗口和脱敏片段，有效期 10 分钟、最多 64 条；响应返回临时 `previewId`、`selectionDigest`、`sessions`、`snippets`（含 `projectId`、`projectName`、`sessionKey`、`snippetId`、`at`、`turn`、`role`、`text`、`redacted`、`truncated`）、`target: "offline-mock"` 与 `modelCalls: 0`。内存条目与响应都不包含来源路径、行偏移、原始差异或未脱敏正文。
 
 页面行为：点击「下一步：预览所选片段」后展示加载状态与取消按钮；成功后面板列出所选窗口、片段时间和脱敏正文，标出目标离线模拟器与模型调用 0 次，并在脱敏或截断的片段上显示标记。取消预览、修改选区、切换范围或项目、重新查询会清空面板并取消未完成的请求；收到 409 时清空旧选区和预览并提示「来源已变化，请重新选择片段。」。
 

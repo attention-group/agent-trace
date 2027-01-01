@@ -1044,7 +1044,13 @@ test("learn page: preview redacts picked snippets, can be cancelled and asks to 
       {
         at: "2026-03-02T02:05:00Z",
         role: "assistant",
-        text: "run this patch:\n```diff\n+return user?.id;\n```\nExit code: 0\nvisible tail",
+        text:
+          "visible head\n" +
+          "run this patch:\n```diff\n+return user?.id;\n```\n" +
+          "before block\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\n-----END PRIVATE KEY-----\n\n" +
+          "Command output:\nSYNTHETIC_RESULT\n\n" +
+          "*** Begin Patch\n*** Add File: demo.txt\n+SYNTHETIC_PATCH\n*** End Patch\n" +
+          "after block\nExit code: 0\nvisible tail",
         turn: 1,
       },
     ]),
@@ -1082,8 +1088,16 @@ test("learn page: preview redacts picked snippets, can be cancelled and asks to 
   const previewText = await p.locator(".learn-preview").innerText();
   assert.match(previewText, /\[已移除凭据\]/);
   assert.match(previewText, /\[已移除代码块\]/);
+  assert.match(previewText, /\[已移除命令结果\]/);
+  assert.match(previewText, /\[已移除补丁\]/);
+  assert.match(previewText, /visible head/);
+  assert.match(previewText, /before block/);
+  assert.match(previewText, /after block/);
   assert.match(previewText, /visible tail/);
-  for (const forbidden of ["sk-synth-SECRET1234567890", "hunter2", "return user?.id", "Exit code: 0", "EXCLUDED_3"]) {
+  for (const forbidden of [
+    "sk-synth-SECRET1234567890", "hunter2", "return user?.id", "Exit code: 0", "EXCLUDED_3",
+    "SYNTHETIC_KEY_BODY", "SYNTHETIC_RESULT", "SYNTHETIC_PATCH", "BEGIN PRIVATE KEY", "Begin Patch",
+  ]) {
     assert.ok(!previewText.includes(forbidden), `preview should not show ${forbidden}`);
   }
   assert.equal(await p.locator(".learn-preview-badge").count(), 2);

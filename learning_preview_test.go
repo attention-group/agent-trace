@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +70,23 @@ func previewSelection(t *testing.T, h http.Handler, addr string, from, to int64,
 	return sel
 }
 
+func previewMux(reader *sessionReader) (*http.ServeMux, *learningPreviewStore) {
+	previews := newLearningPreviewStore()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/learning/preview", func(w http.ResponseWriter, r *http.Request) {
+		serveLearningPreview(w, r, reader, previews)
+	})
+	return mux, previews
+}
+
+func previewWindow(t *testing.T, fromText, toText string) (int64, int64) {
+	t.Helper()
+	fromRaw, toRaw := rangeQuery(t, fromText, toText)
+	fromMS, _ := strconv.ParseInt(fromRaw, 10, 64)
+	toMS, _ := strconv.ParseInt(toRaw, 10, 64)
+	return fromMS, toMS
+}
+
 func TestLearningPreviewRedactsSensitiveContent(t *testing.T) {
 	dir := t.TempDir()
 	const secret = "sk-synthetic-secret-1234567890"
@@ -75,7 +94,7 @@ func TestLearningPreviewRedactsSensitiveContent(t *testing.T) {
 		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
 		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
 		messageLine("2026-03-02T02:00:00Z", "user", "please use "+secret+" and password=hunter2 to login"),
-		"{\"timestamp\":\"2026-03-02T02:01:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"run this patch:\\n```diff\\n+return user?.id;\\n```\\nExit code: 0\\nplain answer stays\"}]}}",
+		messageLine("2026-03-02T02:01:00Z", "assistant", "run this patch:\n```diff\n+return user?.id;\n```\nbefore block\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\n-----END PRIVATE KEY-----\n\nCommand output:\nSYNTHETIC_RESULT\n\n*** Begin Patch\n*** Add File: demo.txt\n+SYNTHETIC_PATCH\n*** End Patch\nafter block\nExit code: 0\nplain answer stays"),
 		messageLine("2026-03-02T02:02:00Z", "assistant", "second plain answer"),
 	)
 	writeRolloutFile(t, dir, "blog.jsonl",
@@ -102,7 +121,8 @@ func TestLearningPreviewRedactsSensitiveContent(t *testing.T) {
 		t.Fatal("preview response must not be cached")
 	}
 	body := w.Body.String()
-	for _, forbidden := range []string{secret, "hunter2", "return user?.id", "EXCLUDED_3", dir, "shop.jsonl"} {
+	for _, forbidden := range []string{secret, "hunter2", "return user?.id", "EXCLUDED_3", dir, "shop.jsonl",
+		"SYNTHETIC_KEY_BODY", "SYNTHETIC_RESULT", "SYNTHETIC_PATCH", "-----BEGIN PRIVATE KEY-----", "*** Begin Patch"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("preview leaked %q: %s", forbidden, body)
 		}
@@ -123,8 +143,11 @@ func TestLearningPreviewRedactsSensitiveContent(t *testing.T) {
 	}
 	if !got.Snippets[1].Redacted || strings.Contains(got.Snippets[1].Text, "return user?.id") ||
 		!strings.Contains(got.Snippets[1].Text, "[已移除代码块]") || strings.Contains(got.Snippets[1].Text, "Exit code: 0") ||
+		!strings.Contains(got.Snippets[1].Text, "[已移除凭据]") || !strings.Contains(got.Snippets[1].Text, "[已移除命令结果]") ||
+		!strings.Contains(got.Snippets[1].Text, "[已移除补丁]") ||
+		!strings.Contains(got.Snippets[1].Text, "before block") || !strings.Contains(got.Snippets[1].Text, "after block") ||
 		!strings.Contains(got.Snippets[1].Text, "plain answer stays") {
-		t.Fatalf("assistant snippet should drop patch and command output: %+v", got.Snippets[1])
+		t.Fatalf("assistant snippet should drop patch, key and command output: %+v", got.Snippets[1])
 	}
 	if got.Snippets[2].Text != "second plain answer" || got.Snippets[2].Redacted {
 		t.Fatalf("plain snippet changed: %+v", got.Snippets[2])
@@ -271,6 +294,186 @@ func TestLearningPreviewStoreExpiresAndBounds(t *testing.T) {
 	}
 	if _, ok := store.get(last); !ok {
 		t.Fatal("most recent preview should still be stored")
+	}
+}
+
+func TestRedactLearningTextBlocks(t *testing.T) {
+	sample := "before block\n" +
+		"-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\n-----END PRIVATE KEY-----\n\n" +
+		"Command output:\nSYNTHETIC_RESULT\nmore output\n\n" +
+		"*** Begin Patch\n*** Add File: demo.txt\n+SYNTHETIC_PATCH\n*** End Patch\n" +
+		"after block"
+	text, changed := redactLearningText(sample)
+	if !changed {
+		t.Fatal("block redaction should report a change")
+	}
+	for _, forbidden := range []string{"SYNTHETIC_KEY_BODY", "SYNTHETIC_RESULT", "more output", "SYNTHETIC_PATCH",
+		"BEGIN PRIVATE KEY", "Begin Patch", "End Patch"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("redacted text leaked %q: %q", forbidden, text)
+		}
+	}
+	for _, want := range []string{"before block", "after block", "[已移除凭据]", "[已移除命令结果]", "[已移除补丁]"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("redacted text missing %q: %q", want, text)
+		}
+	}
+	unclosedKey, changed := redactLearningText("keep before\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\nkeep after")
+	if !changed || strings.Contains(unclosedKey, "SYNTHETIC_KEY_BODY") || !strings.Contains(unclosedKey, "keep before") {
+		t.Fatalf("unclosed key block = %q", unclosedKey)
+	}
+	unclosedPatch, changed := redactLearningText("keep first\n*** Begin Patch\n*** Add File: x\n+SYNTHETIC_PATCH")
+	if !changed || strings.Contains(unclosedPatch, "SYNTHETIC_PATCH") || !strings.Contains(unclosedPatch, "keep first") {
+		t.Fatalf("unclosed patch block = %q", unclosedPatch)
+	}
+	unclosedFence, changed := redactLearningText("lead\n```go\nsecret code")
+	if !changed || strings.Contains(unclosedFence, "secret code") || !strings.Contains(unclosedFence, "lead") {
+		t.Fatalf("unclosed fence = %q", unclosedFence)
+	}
+	command, _ := redactLearningText("Command output:\nRESULT_LINE\nmore output\n\nafter command")
+	if strings.Contains(command, "RESULT_LINE") || strings.Contains(command, "more output") || !strings.Contains(command, "after command") {
+		t.Fatalf("command output block = %q", command)
+	}
+}
+
+func TestVerifyLearningPreviewHitRejectsReplacedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shop.jsonl")
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+	)
+	hits, err := buildLearningPreviewHits(context.Background(), dir)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("hits = %d, err = %v", len(hits), err)
+	}
+	var hit learningPreviewHit
+	for _, item := range hits {
+		hit = item
+	}
+	text, err := verifyLearningPreviewHit(hit)
+	if err != nil || text != "shop question" {
+		t.Fatalf("initial verify = %q, %v", text, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace the file with a new inode carrying identical bytes: the line
+	// digest still matches, so only the opened file identity catches it.
+	replacement := filepath.Join(dir, "replacement.tmp")
+	if err := os.WriteFile(replacement, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := verifyLearningPreviewHit(hit); !errors.Is(err, ErrLearningSourceChanged) || text != "" {
+		t.Fatalf("replaced file verify = %q, %v", text, err)
+	}
+}
+
+func TestLearningPreviewRedactsInResponseAndMemory(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "visible before\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\n-----END PRIVATE KEY-----\n\nCommand output:\nSYNTHETIC_RESULT\n\n*** Begin Patch\n*** Add File: demo.txt\n+SYNTHETIC_PATCH\n*** End Patch\nvisible after"),
+	)
+	writeRolloutFile(t, dir, "notes.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"notes-session","cwd":"/sample/notes"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"notes-t1"}}`,
+		messageLine("2026-03-02T02:03:00Z", "assistant", "EXCLUDED_3"),
+	)
+	addr := "127.0.0.1:19571"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T01:00:00Z", "2026-03-03T01:00:00Z")
+	sel := previewSelection(t, h, addr, from, to, "shop")
+	mux, previews := previewMux(reader)
+	w := postPreview(t, mux, addr, sel)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	forbidden := []string{"SYNTHETIC_KEY_BODY", "SYNTHETIC_RESULT", "SYNTHETIC_PATCH", "EXCLUDED_3", "BEGIN PRIVATE KEY", "Begin Patch"}
+	checks := []struct {
+		name string
+		text string
+	}{
+		{"http response", w.Body.String()},
+	}
+	previews.mu.Lock()
+	for id, entry := range previews.entries {
+		data, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks = append(checks, struct {
+			name string
+			text string
+		}{"memory preview " + id, string(data)})
+	}
+	count := len(previews.entries)
+	previews.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("stored previews = %d, want 1", count)
+	}
+	for _, check := range checks {
+		for _, item := range forbidden {
+			if strings.Contains(check.text, item) {
+				t.Fatalf("%s leaked %q: %s", check.name, item, check.text)
+			}
+		}
+		for _, want := range []string{"visible before", "visible after", "[已移除凭据]", "[已移除命令结果]", "[已移除补丁]"} {
+			if !strings.Contains(check.text, want) {
+				t.Fatalf("%s missing %q: %s", check.name, want, check.text)
+			}
+		}
+	}
+}
+
+func TestLearningPreviewRejectsTrailingPayloadsWithoutStoring(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+	)
+	addr := "127.0.0.1:19572"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T01:00:00Z", "2026-03-03T01:00:00Z")
+	sel := previewSelection(t, h, addr, from, to)
+	raw, err := json.Marshal(sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, previews := previewMux(reader)
+	for name, body := range map[string]string{
+		"trailing open object": string(raw) + "{",
+		"trailing object":      string(raw) + "{}",
+		"oversized whitespace": string(raw) + strings.Repeat(" ", learningPreviewBody),
+	} {
+		w := postPreview(t, mux, addr, body)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, body = %s", name, w.Code, w.Body.String())
+		}
+		previews.mu.Lock()
+		stored := len(previews.entries)
+		previews.mu.Unlock()
+		if stored != 0 {
+			t.Fatalf("%s stored %d previews", name, stored)
+		}
+	}
+	if w := postPreview(t, mux, addr, sel); w.Code != http.StatusOK {
+		t.Fatalf("valid preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	previews.mu.Lock()
+	stored := len(previews.entries)
+	previews.mu.Unlock()
+	if stored != 1 {
+		t.Fatalf("stored previews = %d, want 1", stored)
 	}
 }
 
