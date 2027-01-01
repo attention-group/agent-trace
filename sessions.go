@@ -39,6 +39,7 @@ type rollout struct {
 	rebuild                  bool
 	stale                    bool
 	resumed, rebuilt         bool
+	pendingNotice            bool
 	generation               int64
 	committed                int
 	partial                  bool
@@ -104,6 +105,10 @@ type sessionSnapshot struct {
 }
 
 func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
+	return s.scan(ctx, false)
+}
+
+func (s *sessionReader) scan(ctx context.Context, background bool) (sessionSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.index != nil {
@@ -153,6 +158,17 @@ func (s *sessionReader) snapshot(ctx context.Context) (sessionSnapshot, error) {
 				return nil
 			}
 			file = s.files[path]
+		} else if s.index != nil && s.index.db != nil && !file.stale {
+			// A background import must survive the next foreground scan. Keep the
+			// displayed notice stable between that scan and the status request,
+			// without rearming it on subsequent background scans.
+			old := s.files[path]
+			if file.rebuilt || file.resumed {
+				file.pendingNotice = background
+			} else if old != nil && (background || old.pendingNotice) {
+				file.resumed, file.rebuilt = old.resumed, old.rebuilt
+				file.pendingNotice = background && old.pendingNotice
+			}
 		}
 		next[path] = file
 		keys := keysForSession("codex", file.root, file.session)

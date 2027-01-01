@@ -8,6 +8,22 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { mergeProgress } from "./src/liveProgress.ts";
+
+test("mergeProgress consumes updates only on successful refresh and resets on a lower poll", () => {
+  const progress = (seq, retryable = false) => ({ seq, retryable });
+  const initial = mergeProgress(undefined, progress(3), "poll");
+  const polled = mergeProgress(initial, progress(5), "poll");
+  assert.deepEqual(polled, { latest: progress(5), seen: 3 });
+  const failed = mergeProgress(polled, progress(6, true), "refresh");
+  assert.deepEqual(failed, { latest: progress(6, true), seen: 3 });
+  for (const seq of [5, 6]) assert.equal(mergeProgress(failed, progress(seq), "event"), failed);
+  const pushed = mergeProgress(failed, progress(7), "event");
+  assert.deepEqual(pushed, { latest: progress(7), seen: 3 });
+  const refreshed = mergeProgress(pushed, progress(7), "refresh");
+  assert.deepEqual(refreshed, { latest: progress(7), seen: 7 });
+  assert.deepEqual(mergeProgress(refreshed, progress(1), "poll"), { latest: progress(1), seen: 1 });
+});
 
 async function openDashboard(t, args) {
   // Isolate both home paths even if the CLI defaults change.
@@ -289,7 +305,14 @@ test(
     } finally {
       db.close();
     }
+    // Force the background retry to win. Reading status must not start a scan.
+    await p.waitForFunction(async () => {
+      const status = await (await fetch("/api/live/status")).json();
+      return !status.retryable && status.rebuilt === 1;
+    }, undefined, { polling: 100 });
+    const updated = p.waitForResponse(url + "api/index/status");
     await refresh.click();
+    assert.equal((await (await updated).json()).rebuilt, 1);
     await p.getByText(/已重建 1 个文件/).waitFor();
     await view.first().click();
     assert.match(await preview.innerText(), /return user\?\.id/);

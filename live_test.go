@@ -211,3 +211,74 @@ func TestLiveDisabled(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveForegroundNotice(t *testing.T) {
+	dir := t.TempDir()
+	s := indexedReader(t, dir)
+	path := filepath.Join(dir, "a.jsonl")
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan := func() {
+		t.Helper()
+		if _, err := s.snapshot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(start)
+	scan()
+	write(strings.Replace(start, "test-1", "test-2", 1) + "bad\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, wake := s.subscribe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.watch(ctx, 10*time.Millisecond)
+	}()
+	select {
+	case <-wake:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background rebuild timed out")
+	}
+	// The wakeup signals a committed transaction. Read under the scanner
+	// lock before cancelling so publication of the snapshot finishes too.
+	p := s.indexStatus()
+	cancel()
+	<-done
+	if p.Rebuilt != 1 || p.Skipped != 1 {
+		t.Fatalf("background rebuild: %+v", p)
+	}
+	scan()
+	if p := s.indexStatus(); p.Rebuilt != 1 {
+		t.Fatalf("foreground lost rebuild: %+v", p)
+	}
+	scan()
+	if p := s.indexStatus(); p.Rebuilt != 0 {
+		t.Fatalf("repeated rebuild: %+v", p)
+	}
+
+	// Restart against the same cursor. An unrelated background scan before
+	// and after the foreground refresh must neither drop nor rearm the notice.
+	s = &sessionReader{dir: dir, index: s.index}
+	background := func() {
+		t.Helper()
+		if _, err := s.scan(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	background()
+	background()
+	scan()
+	background()
+	if p := s.indexStatus(); p.Resumed != 1 || p.Rebuilt != 0 {
+		t.Fatalf("lost resume: %+v", p)
+	}
+	scan()
+	if p := s.indexStatus(); p.Resumed != 0 {
+		t.Fatalf("repeated resume: %+v", p)
+	}
+}

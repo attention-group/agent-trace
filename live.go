@@ -89,7 +89,7 @@ func (s *sessionReader) serveLiveStatus(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if r.URL.Query().Get("refresh") == "1" {
-		if _, err := s.snapshot(r.Context()); err != nil {
+		if _, err := s.scan(r.Context(), true); err != nil {
 			http.Error(w, "scan unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -163,7 +163,7 @@ func (s *sessionReader) watch(ctx context.Context, interval time.Duration) {
 			// Share the foreground importer and its retry state. Wait a full
 			// interval after each scan, even if the last one ran slowly.
 			if !s.unchanged(ctx) {
-				_, _ = s.snapshot(ctx)
+				_, _ = s.scan(ctx, true)
 			}
 			timer.Reset(interval)
 		}
