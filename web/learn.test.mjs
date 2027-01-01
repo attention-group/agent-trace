@@ -26,6 +26,7 @@ import {
   toggleSnippet,
 } from "./src/learnSelection.ts";
 import { parsePreviewPayload } from "./src/learnPreview.ts";
+import { credentialFromPreview, credentialState, PREVIEW_TARGET } from "./src/learnConsent.ts";
 
 const HOUR = 3_600_000;
 
@@ -277,13 +278,15 @@ async function openLearnWithFiles(t, time, timezoneId, files, port = "19532", { 
   p.on("pageerror", (e) => errors.push(e.message));
   const requests = [];
   const previewRequests = [];
+  const cancelRequests = [];
   p.on("request", (r) => {
     if (r.url().includes("/api/learning/candidates")) requests.push(r.url());
-    if (r.url().includes("/api/learning/preview")) previewRequests.push(r);
+    if (r.url().includes("/api/learning/preview") && r.method() === "POST") previewRequests.push(r);
+    if (r.url().includes("/api/learning/preview/") && r.method() === "DELETE") cancelRequests.push(r);
   });
   await p.clock.setFixedTime(time);
   await p.goto(url);
-  return { p, errors, requests, previewRequests, logs, home, indexDb };
+  return { p, errors, requests, previewRequests, cancelRequests, logs, home, indexDb };
 }
 
 test("learn page: confirmed range lists candidates only after the query", { timeout: 45000 }, async (t) => {
@@ -1022,10 +1025,13 @@ test("preview payload parser rejects malformed shapes and keeps redaction flags"
       },
     ],
     modelCalls: 0,
+    expiresAt: 1_700_000_600_000,
   };
   assert.deepEqual(parsePreviewPayload(valid), valid);
   assert.equal(parsePreviewPayload(null), null);
   assert.equal(parsePreviewPayload({ ...valid, previewId: "" }), null);
+  assert.equal(parsePreviewPayload({ ...valid, expiresAt: undefined }), null);
+  assert.equal(parsePreviewPayload({ ...valid, expiresAt: "soon" }), null);
   assert.equal(parsePreviewPayload({ ...valid, snippets: [{ ...valid.snippets[0], text: 1 }] }), null);
   assert.equal(parsePreviewPayload({ ...valid, snippets: [{ ...valid.snippets[0], redacted: "yes" }] }), null);
   assert.equal(parsePreviewPayload({ ...valid, sessions: [1] }), null);
@@ -1121,5 +1127,136 @@ test("learn page: preview redacts picked snippets, can be cancelled and asks to 
   assert.equal(previewRequests.length, 2);
   assert.match(await summary.innerText(), /已选 0 个会话 · 0 个片段/);
   assert.equal(await continueButton.isDisabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test("consent helpers reject expired, foreign-target and mismatched credentials", () => {
+  const payload = {
+    previewId: "p1",
+    from: 10,
+    to: 20,
+    target: "offline-mock",
+    selectionDigest: "d1",
+    sessions: ["sk-1"],
+    snippets: [],
+    modelCalls: 0,
+    expiresAt: 5000,
+  };
+  const credential = credentialFromPreview(payload);
+  assert.deepEqual(credential, {
+    previewId: "p1",
+    selectionDigest: "d1",
+    target: "offline-mock",
+    expiresAt: 5000,
+  });
+  assert.equal(PREVIEW_TARGET, "offline-mock");
+  assert.equal(
+    credentialState(credential, { selectionDigest: "d1", target: "offline-mock", now: 4999 }),
+    "ok",
+  );
+  assert.equal(
+    credentialState(credential, { selectionDigest: "d1", target: "offline-mock", now: 5000 }),
+    "expired",
+  );
+  assert.equal(
+    credentialState(credential, { selectionDigest: "d1", target: "offline-mock", now: 6000 }),
+    "expired",
+  );
+  assert.equal(
+    credentialState({ ...credential, target: "cloud-model" }, { selectionDigest: "d1", target: "cloud-model", now: 1 }),
+    "target",
+  );
+  assert.equal(
+    credentialState(credential, { selectionDigest: "d1", target: "cloud-model", now: 1 }),
+    "target",
+  );
+  assert.equal(
+    credentialState(credential, { selectionDigest: "d2", target: "offline-mock", now: 1 }),
+    "selection",
+  );
+  assert.equal(
+    credentialState({ ...credential, expiresAt: Number.NaN }, { selectionDigest: "d1", target: "offline-mock", now: 1 }),
+    "expired",
+  );
+});
+
+test("learn page: preview can be confirmed, narrowed by removing a snippet and previewed again", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "shop question one", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "shop answer one", turn: 1 },
+    ]),
+  };
+  const { p, errors, previewRequests, cancelRequests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+    "19535",
+  );
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  const shopRow = p.locator(".learn-candidate").filter({ hasText: "shop" });
+  const summary = p.locator(".learn-selection-summary");
+  const continueButton = p.locator(".learn-continue");
+  await shopRow.locator(".learn-session-check").check();
+  await continueButton.click();
+  await p.locator(".learn-preview").waitFor();
+  assert.equal(previewRequests.length, 1);
+  const posted = JSON.parse(previewRequests[0].postData() ?? "{}");
+  assert.equal(posted.target, "offline-mock");
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 2);
+  assert.equal(await p.locator(".learn-preview-confirmed").count(), 0);
+
+  // Confirming keeps the preview on screen and marks it confirmed.
+  await p.locator(".learn-preview-confirm").click();
+  await p.locator(".learn-preview-confirmed").waitFor();
+  assert.match(await p.locator(".learn-preview-confirmed").innerText(), /离线模拟器（offline-mock）/);
+  assert.equal(await p.locator(".learn-preview-confirm").isDisabled(), true);
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 2);
+
+  // Removing one snippet withdraws the credential on the server and closes
+  // the panel; the selection is narrowed to the remaining snippet.
+  const removedId = await p.locator(".learn-preview-snippet").first().getAttribute("data-snippet-id");
+  await p.locator(".learn-preview-snippet").first().getByRole("button", { name: "移除片段" }).click();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(await p.locator(".learn-preview-confirmed").count(), 0);
+  assert.match(await summary.innerText(), /已选 1 个会话 · 1 个片段/);
+  for (let n = 0; n < 40 && cancelRequests.length < 1; n++) await delay(50);
+  assert.equal(cancelRequests.length, 1);
+  assert.match(cancelRequests[0].url(), /\/api\/learning\/preview\/[0-9a-f]{32}$/);
+
+  // Previewing again only carries the remaining snippet.
+  await continueButton.click();
+  await p.locator(".learn-preview").waitFor();
+  assert.equal(previewRequests.length, 2);
+  const narrowed = JSON.parse(previewRequests[1].postData() ?? "{}");
+  assert.equal(narrowed.items.length, 1);
+  assert.notEqual(narrowed.items[0].snippetId, removedId);
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 1);
+  assert.match(await p.locator(".learn-preview").innerText(), /shop answer one/);
+
+  // Re-previewing the same selection withdraws the previous credential and
+  // asks the server for a fresh one.
+  await p.locator(".learn-preview-repreview").click();
+  for (let n = 0; n < 40 && previewRequests.length < 3; n++) await delay(50);
+  assert.equal(previewRequests.length, 3);
+  for (let n = 0; n < 40 && cancelRequests.length < 2; n++) await delay(50);
+  assert.equal(cancelRequests.length, 2);
+  await p.locator(".learn-preview").waitFor();
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 1);
+
+  // Cancelling clears the panel, keeps the picks, withdraws the credential and
+  // leaves browser storage untouched.
+  await p.locator(".learn-preview-cancel").click();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(await p.locator(".learn-selection-ready").count(), 0);
+  assert.match(await summary.innerText(), /已选 1 个会话 · 1 个片段/);
+  for (let n = 0; n < 40 && cancelRequests.length < 3; n++) await delay(50);
+  assert.equal(cancelRequests.length, 3);
+  assert.deepEqual(await p.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   assert.deepEqual(errors, []);
 });

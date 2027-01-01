@@ -347,6 +347,9 @@ func registerLearningRoutes(mux *http.ServeMux, sessions *sessionReader) {
 	mux.HandleFunc("POST /api/learning/preview", func(w http.ResponseWriter, r *http.Request) {
 		serveLearningPreview(w, r, sessions, previews)
 	})
+	mux.HandleFunc("DELETE /api/learning/preview/{id}", func(w http.ResponseWriter, r *http.Request) {
+		serveLearningPreviewCancel(w, r, previews)
+	})
 	mux.HandleFunc("GET /api/learning/candidates", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")

@@ -77,7 +77,7 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
 - `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
-- `POST /api/learning/preview` 已按 D08 接入，见下文「D08 学习预览」。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
+- `POST /api/learning/preview` 已按 D08 接入，见下文「D08 学习预览」；`DELETE /api/learning/preview/{id}` 取消预览凭证，见「D09 预览确认与取消」。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
 
 ## D06 调用分页与时间线
@@ -151,6 +151,36 @@ node --test web/learn.test.mjs
 - 仅在本进程内存中保存选择摘要、窗口和脱敏片段，有效期 10 分钟、最多 64 条；响应返回临时 `previewId`、`selectionDigest`、`sessions`、`snippets`（含 `projectId`、`projectName`、`sessionKey`、`snippetId`、`at`、`turn`、`role`、`text`、`redacted`、`truncated`）、`target: "offline-mock"` 与 `modelCalls: 0`。内存条目与响应都不包含来源路径、行偏移、原始差异或未脱敏正文。
 
 页面行为：点击「下一步：预览所选片段」后展示加载状态与取消按钮；成功后面板列出所选窗口、片段时间和脱敏正文，标出目标离线模拟器与模型调用 0 次，并在脱敏或截断的片段上显示标记。取消预览、修改选区、切换范围或项目、重新查询会清空面板并取消未完成的请求；收到 409 时清空旧选区和预览并提示「来源已变化，请重新选择片段。」。
+
+冒烟（合成数据，隔离 `HOME`、`CODEX_HOME`）：
+
+```sh
+npm run build --prefix web && go build -o bin/agent-trace .
+go test -run 'TestLearningPreview|TestRedactLearningText' ./...
+node --test web/learn.test.mjs
+```
+
+## D09 预览确认与取消
+
+`POST /api/learning/preview` 的请求体在 D07 选区结构上增加可选 `target`，只接受 `offline-mock`（省略时取该默认值）；其他目标返回 400 与 `{"error": "...", "code": "target"}`，且不保存任何预览。响应在 D08 字段外增加 `expiresAt`（Unix 毫秒，为写入内存时的 10 分钟有效期）。
+
+服务端为每个 `previewId` 绑定：
+
+- 选区摘要 `selectionDigest`（窗口与有序片段列表）、选中的 `items` 与窗口 `from`/`to`。
+- 目标 `offline-mock`。
+- 内容摘要：对 `target`、`selectionDigest` 与每个片段的 `projectId`、`sessionKey`、`snippetId`、`at`、`turn`、`role`、`text`、`redacted`、`truncated` 计算 SHA-256，仅保存在内存条目中。
+- 有效期 `expiresAt`，到期后条目与凭证一起失效。
+
+`DELETE /api/learning/preview/{id}` 取消一个预览凭证：响应禁止缓存，返回 `{"cancelled": true}`（仍有效并被移除）或 `{"cancelled": false}`（未知、已过期或已取消），重复取消结果一致。取消后的 `previewId` 不再能通过生成前复核。
+
+生成前复核函数 `verifyLearningPreviewForGeneration` 供后续生成接口调用：按 `previewId` 取回未过期条目，核对目标为 `offline-mock`、内容摘要与内存片段一致、选区摘要与 `items` 一致；传入选区时还要求窗口与选中片段和确认时完全相同。随后重新列出会话目录并逐片段核对文件身份、行摘要与片段 ID，再重新脱敏与截断，结果必须与内存中展示的片段文本和标记一致。凭证缺失、被取消、过期、目标或选区不符返回 `ErrLearningPreviewInvalid`；来源材料改变返回 `ErrLearningSourceChanged`，必须重新预览并确认。
+
+页面行为：
+
+- 预览面板提供「重新预览」「确认预览」「取消预览」以及每个片段的「移除片段」。「确认预览」前按当前目标、选区摘要与本地时钟核对凭证，过期或目标不符时关闭面板并提示「预览已过期，请重新预览。」；确认成功后显示已确认提示并禁用确认按钮。
+- 「移除片段」把该片段移出选区并撤回当前凭证；「重新预览」先撤回旧凭证再按当前选区请求新预览；「取消预览」关闭面板并保留勾选。
+- 撤回凭证时向 `DELETE /api/learning/preview/{id}` 发送一次请求；凭证只保存在页面内存，不写入 `localStorage` 或 `sessionStorage`，确认与取消都不会请求 `POST /api/learning/reports`。
+- 任何选区、范围、项目变化或迟到响应都被序号与取消信号丢弃，旧凭证不会重新显示或带入下一次预览。
 
 冒烟（合成数据，隔离 `HOME`、`CODEX_HOME`）：
 
