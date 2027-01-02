@@ -5,6 +5,7 @@ import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer, request } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
@@ -632,6 +633,11 @@ test("live collection counts committed changes and preserves pending updates on 
   const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
     "-sessions", dir, "-index", join(home, "index.db"),
   ]);
+  const changes = [];
+  p.on("request", (request) => {
+    const params = new URL(request.url()).searchParams;
+    if (params.has("recent") && params.has("sessionKey")) changes.push(params.getAll("sessionKey"));
+  });
   const first = join(logs, "a.jsonl");
   const second = join(logs, "b.jsonl");
   const meta = (id) => JSON.stringify({ type: "session_meta", payload: { id, cwd: "/demo/live" } }) + "\n";
@@ -652,9 +658,16 @@ test("live collection counts committed changes and preserves pending updates on 
   await progress.getByText(/待补全 1 条/).waitFor();
   assert.equal(await pending.innerText(), "1 次");
   assert.equal(await progress.locator(".number").innerText(), "3 条");
+  const recent = p.getByRole("table", { name: "最近调用" });
+  await recent.getByText("two", { exact: true }).waitFor();
+  assert.equal(await recent.locator("tbody tr").count(), 1);
   await appendFile(first, line.slice(50));
   await pending.filter({ hasText: /^2 次$/ }).waitFor();
   assert.equal(await progress.locator(".number").innerText(), "4 条");
+  await recent.getByText("one", { exact: true }).waitFor();
+  assert.equal(await recent.locator("tbody tr").count(), 2);
+  assert.deepEqual(changes.map((keys) => keys.length), [1, 1]);
+  assert.notEqual(changes[0][0], changes[1][0]);
 
   const refresh = p.getByRole("button", { name: "刷新", exact: true });
   await p.route("**/api/live/status?refresh=1", (route) => route.fulfill({ status: 503 }), { times: 1 });
@@ -677,4 +690,114 @@ test("live collection counts committed changes and preserves pending updates on 
   await p.getByRole("table").getByText("one", { exact: true }).waitFor();
   assert.equal(await p.getByRole("table").getByText("two", { exact: true }).count(), 1);
   assert.deepEqual(errors, [[503, url + "api/live/status?refresh=1"]]);
+});
+
+test("live stream replays after 7 without duplicates and closes on navigation", { timeout: 45000 }, async (t) => {
+  const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
+    "-sessions", dir, "-index", join(home, "index.db"),
+  ]);
+  const path = join(logs, "stream.jsonl");
+  const line = (n) => JSON.stringify({ type: "response_item", timestamp: "2026-01-02T00:00:01Z",
+    payload: { type: "function_call", call_id: "x" + n, name: "tool_" + n, arguments: "synthetic-private" } }) + "\n";
+  const scan = async () => (await (await fetch(url + "api/live/status?refresh=1")).json()).seq;
+  await writeFile(path, JSON.stringify({ type: "session_meta", payload: { id: "stream", cwd: "/demo/live" } }) +
+    "\n" + Array.from({ length: 6 }, (_, i) => line(i + 1)).join(""));
+  assert.equal(await scan(), 6);
+
+  // Forward the actual event stream. End the first connection, and gate
+  // the next one until the offline writes have been committed.
+  const ready = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  let holdChanges = false;
+  const connections = new Set();
+  const headers = [];
+  const proxy = createServer(async (req, res) => {
+    const stream = req.url.startsWith("/api/events");
+    if (stream) {
+      headers.push(req.headers["last-event-id"]);
+      if (headers.length > 1) await ready.promise;
+    }
+    if (res.destroyed) return;
+    const upstream = request(url, {
+      path: req.url,
+      headers: { ...req.headers, host: new URL(url).host },
+    }, (response) => {
+      if (holdChanges && req.url.includes("sessionKey=")) {
+        // Keep a real response from the previous generation in flight.
+        held.resolve(res);
+        return;
+      }
+      if (stream) connections.add(res);
+      res.writeHead(response.statusCode, response.headers);
+      response.pipe(res);
+    });
+    res.on("close", () => {
+      connections.delete(res);
+      upstream.destroy();
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => { ready.resolve(); proxy.closeAllConnections(); proxy.close(); });
+
+  const session = await p.context().newCDPSession(p);
+  await session.send("Network.enable");
+  const frames = [];
+  session.on("Network.eventSourceMessageReceived", (event) => frames.push(event));
+  const pages = [];
+  p.on("request", (req) => {
+    const query = new URL(req.url());
+    if (query.pathname === "/api/live/status" && query.searchParams.has("recent")) pages.push(query.searchParams);
+  });
+  await p.goto("http://127.0.0.1:" + proxy.address().port + "/");
+  await p.getByRole("button", { name: "实时采集" }).click();
+  const table = p.getByRole("table", { name: "最近调用" });
+  await table.getByText("tool_6").waitFor();
+  await appendFile(path, line(7));
+  assert.equal(await scan(), 7);
+  await table.getByText("tool_7").waitFor();
+  assert.equal(connections.size, 1);
+  [...connections][0].end();
+  await p.getByText(/连接已断开/).waitFor();
+  await appendFile(path, line(8) + line(9));
+  assert.equal(await scan(), 9);
+  const reconnect = p.waitForResponse((res) => res.url().includes("/api/events?"));
+  ready.resolve();
+  await reconnect;
+  await appendFile(path, line(10));
+  assert.equal(await scan(), 10);
+  await table.getByText("tool_10").waitFor();
+  assert.deepEqual(headers, [undefined, "7"]);
+  assert.deepEqual(frames.map((event) => event.eventId), ["7", "8", "9", "10"]);
+  assert.ok(frames.every((event) => event.eventName === "call" && !event.data.includes("synthetic-private")));
+  const key = JSON.parse(frames[0].data).sessionKey;
+  assert.ok(pages.length >= 3 && pages.slice(1).every((query) => query.get("sessionKey") === key));
+  assert.equal(await table.locator("tbody tr").count(), 10);
+  for (const n of [8, 9, 10]) assert.equal(await table.getByText("tool_" + n, { exact: true }).count(), 1);
+  await appendFile(path, JSON.stringify({ type: "response_item", payload: {
+    type: "function_call_output", call_id: "x10", output: { isError: false } } }) + "\n");
+  assert.equal(await scan(), 11);
+  await table.getByRole("row").filter({ hasText: "tool_10" }).getByText("成功").waitFor();
+  assert.equal(await table.locator("tbody tr").count(), 10);
+  holdChanges = true;
+  await appendFile(path, line(11));
+  assert.equal(await scan(), 12);
+  const stale = await held.promise;
+  const cancelled = once(stale, "close");
+  const restarted = p.waitForResponse((res) => res.url().endsWith("/api/events?after=13"));
+  await writeFile(path, "");
+  assert.equal(await scan(), 13);
+  await Promise.all([cancelled, restarted]);
+  assert.equal(stale.writableEnded, false);
+  await p.getByText("等待调用记录").waitFor();
+  assert.equal(await table.count(), 0);
+  assert.ok(frames.some((frame) => frame.eventName === "reset" && frame.eventId === "13"));
+  assert.equal(connections.size, 1);
+  const closed = once([...connections][0], "close");
+  await p.getByRole("button", { name: "会话记录", exact: true }).click();
+  await closed;
+  assert.equal(connections.size, 0);
+  assert.deepEqual(errors, []);
 });
