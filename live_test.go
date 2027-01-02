@@ -167,6 +167,12 @@ func TestLiveMigrationAndRetention(t *testing.T) {
 	if err := s.index.db.QueryRow("SELECT min(seq),count(*) FROM notifications").Scan(&first, &n); err != nil || first != 3 || n != 1024 {
 		t.Fatal(first, n, err)
 	}
+	if batch, err := s.replay(t.Context(), 1, 1026); err != nil || len(batch) != 1 || batch[0].kind != "reset" || batch[0].seq != 1026 {
+		t.Fatal("expired position must reset", err)
+	}
+	if batch, err := s.replay(t.Context(), 2, 1026); err != nil || len(batch) != 1024 || batch[0].seq != 3 {
+		t.Fatal("oldest retained notification must replay", err)
+	}
 	before := s.index.live.CommittedAt
 	if !s.unchanged(t.Context()) {
 		t.Fatal("idle poll requested full scan")
@@ -204,10 +210,12 @@ func TestLiveDisabled(t *testing.T) {
 	const addr = "127.0.0.1:19527"
 	for _, s := range []*sessionReader{nil, {dir: t.TempDir()}} {
 		s.watch(t.Context(), time.Second)
-		w := httptest.NewRecorder()
-		handler(addr, nil, s).ServeHTTP(w, httptest.NewRequest("GET", "http://"+addr+"/api/live/status", nil))
-		if w.Code != 404 {
-			t.Fatalf("unexpected live endpoint: %d", w.Code)
+		for _, path := range []string{"/api/live/status", "/api/events"} {
+			w := httptest.NewRecorder()
+			handler(addr, nil, s).ServeHTTP(w, httptest.NewRequest("GET", "http://"+addr+path, nil))
+			if w.Code != 404 {
+				t.Fatalf("unexpected %s: %d", path, w.Code)
+			}
 		}
 	}
 }

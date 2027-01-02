@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,8 +11,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
+
+const retainedEvents = 1024
 
 // Keep only identifiers for replay. Always retain the newest row so SQLite
 // cannot reuse a committed sequence number when pruning older entries.
@@ -42,8 +46,8 @@ func (l *liveState) commit(tx *sql.Tx) error {
 	if err := tx.QueryRow("SELECT coalesce(max(seq),0) FROM notifications").Scan(&seq); err != nil {
 		return err
 	}
-	if seq > 1024 && seq != l.Seq {
-		if _, err := tx.Exec("DELETE FROM notifications WHERE seq<=?", seq-1024); err != nil {
+	if seq > retainedEvents && seq != l.Seq {
+		if _, err := tx.Exec("DELETE FROM notifications WHERE seq<=?", seq-retainedEvents); err != nil {
 			return err
 		}
 	}
@@ -98,10 +102,45 @@ func (s *sessionReader) serveLiveStatus(w http.ResponseWriter, r *http.Request) 
 	state := struct {
 		indexStatus
 		liveState
-	}{s.progress(), s.index.live}
+		Recent *[]liveCall `json:"recent,omitempty"`
+	}{indexStatus: s.progress(), liveState: s.index.live}
+	published := s.published
 	s.mu.Unlock()
+	if r.URL.Query().Get("recent") == "1" || r.URL.Query().Get("refresh") == "1" {
+		recent := recentCalls(published, r.URL.Query()["sessionKey"])
+		state.Recent = &recent
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(state)
+}
+
+// Live is a summary, with no command body, files or source positions.
+type liveCall struct {
+	SessionKey string `json:"sessionKey"`
+	CallKey    string `json:"callKey"`
+	At         int64  `json:"at"`
+	Project    string `json:"project"`
+	Session    string `json:"session"`
+	Tool       string `json:"tool"`
+	Status     string `json:"status"`
+}
+
+// Published calls are already sorted newest first within each session.
+func recentCalls(published map[sessionKeys]*sessionData, sessions []string) []liveCall {
+	const size = 20
+	result := make([]liveCall, 0, size)
+	for keys, data := range published {
+		if len(sessions) > 0 && !slices.Contains(sessions, keys.SessionKey) {
+			continue
+		}
+		for _, c := range data.calls[:min(size, len(data.calls))] {
+			result = append(result, liveCall{keys.SessionKey, c.CallKey, c.At, c.Project, c.Session, c.Tool, callState(c)})
+		}
+	}
+	slices.SortFunc(result, func(a, b liveCall) int {
+		return cmp.Or(cmp.Compare(b.At, a.At), cmp.Compare(b.CallKey, a.CallKey))
+	})
+	return result[:min(size, len(result))]
 }
 
 // Avoid copying and sorting the entire call history on idle ticks.

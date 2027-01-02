@@ -632,6 +632,11 @@ test("live collection counts committed changes and preserves pending updates on 
   const { p, url, logs, errors } = await openDashboard(t, (home, dir) => [
     "-sessions", dir, "-index", join(home, "index.db"),
   ]);
+  const changes = [];
+  p.on("request", (request) => {
+    const params = new URL(request.url()).searchParams;
+    if (params.has("recent") && params.has("sessionKey")) changes.push(params.getAll("sessionKey"));
+  });
   const first = join(logs, "a.jsonl");
   const second = join(logs, "b.jsonl");
   const meta = (id) => JSON.stringify({ type: "session_meta", payload: { id, cwd: "/demo/live" } }) + "\n";
@@ -652,9 +657,16 @@ test("live collection counts committed changes and preserves pending updates on 
   await progress.getByText(/待补全 1 条/).waitFor();
   assert.equal(await pending.innerText(), "1 次");
   assert.equal(await progress.locator(".number").innerText(), "3 条");
+  const recent = p.getByRole("table", { name: "最近调用" });
+  await recent.getByText("two", { exact: true }).waitFor();
+  assert.equal(await recent.locator("tbody tr").count(), 1);
   await appendFile(first, line.slice(50));
   await pending.filter({ hasText: /^2 次$/ }).waitFor();
   assert.equal(await progress.locator(".number").innerText(), "4 条");
+  await recent.getByText("one", { exact: true }).waitFor();
+  assert.equal(await recent.locator("tbody tr").count(), 2);
+  assert.deepEqual(changes.map((keys) => keys.length), [1, 1]);
+  assert.notEqual(changes[0][0], changes[1][0]);
 
   const refresh = p.getByRole("button", { name: "刷新", exact: true });
   await p.route("**/api/live/status?refresh=1", (route) => route.fulfill({ status: 503 }), { times: 1 });
