@@ -25,6 +25,12 @@ import (
 // page has to re-confirm the selection instead of showing stale text.
 var ErrLearningSourceChanged = errors.New("learning preview sources changed")
 
+// ErrLearningPreviewInvalid reports a previewId that can no longer be used to
+// confirm or generate: it was cancelled, expired, issued for another target or
+// selection, or its stored content no longer matches the digest taken when the
+// preview was built. The page has to request a fresh preview.
+var ErrLearningPreviewInvalid = errors.New("learning preview is no longer valid")
+
 const (
 	learningPreviewTarget = "offline-mock"
 	learningPreviewTTL    = 10 * time.Minute
@@ -57,18 +63,44 @@ type learningPreviewResponse struct {
 	Sessions        []string                 `json:"sessions"`
 	Snippets        []learningPreviewSnippet `json:"snippets"`
 	ModelCalls      int                      `json:"modelCalls"`
+	ExpiresAt       int64                    `json:"expiresAt"`
+}
+
+// learningPreviewRequest is the preview body: the same selection the page
+// sends for candidates, plus an optional target. Only the local offline mock
+// is accepted; omitting target keeps the default.
+type learningPreviewRequest struct {
+	From   int64                   `json:"from"`
+	To     int64                   `json:"to"`
+	Items  []learningSelectionItem `json:"items"`
+	Target string                  `json:"target,omitempty"`
+}
+
+func (r learningPreviewRequest) selection() learningSelection {
+	return learningSelection{From: r.From, To: r.To, Items: r.Items}
+}
+
+func (r learningPreviewRequest) resolvedTarget() (string, bool) {
+	if r.Target == "" {
+		return learningPreviewTarget, true
+	}
+	return r.Target, r.Target == learningPreviewTarget
 }
 
 // learningPreviewEntry lives only in memory for a short time. It keeps the
-// confirmed selection digest and the already redacted snippets, never raw
-// source text; a later report request can bind to this previewId.
+// confirmed selection digest, target and content digest together with the
+// already redacted snippets, never raw source text; a later report request
+// must present the same previewId before anything is generated.
 type learningPreviewEntry struct {
-	From     int64
-	To       int64
-	Digest   string
-	Sessions []string
-	Snippets []learningPreviewSnippet
-	Expires  time.Time
+	From          int64
+	To            int64
+	Digest        string
+	Target        string
+	ContentDigest string
+	Items         []learningSelectionItem
+	Sessions      []string
+	Snippets      []learningPreviewSnippet
+	Expires       time.Time
 }
 
 type learningPreviewStore struct {
@@ -81,10 +113,10 @@ func newLearningPreviewStore() *learningPreviewStore {
 	return &learningPreviewStore{entries: map[string]learningPreviewEntry{}, now: time.Now}
 }
 
-func (s *learningPreviewStore) put(entry learningPreviewEntry) (string, bool) {
+func (s *learningPreviewStore) put(entry learningPreviewEntry) (string, time.Time, bool) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", false
+		return "", time.Time{}, false
 	}
 	id := hex.EncodeToString(raw[:])
 	s.mu.Lock()
@@ -105,9 +137,10 @@ func (s *learningPreviewStore) put(entry learningPreviewEntry) (string, bool) {
 		}
 		delete(s.entries, oldestKey)
 	}
-	entry.Expires = now.Add(learningPreviewTTL)
+	expires := now.Add(learningPreviewTTL)
+	entry.Expires = expires
 	s.entries[id] = entry
-	return id, true
+	return id, expires, true
 }
 
 func (s *learningPreviewStore) get(id string) (learningPreviewEntry, bool) {
@@ -122,6 +155,20 @@ func (s *learningPreviewStore) get(id string) (learningPreviewEntry, bool) {
 		return learningPreviewEntry{}, false
 	}
 	return entry, true
+}
+
+// cancel drops a previewId so it can no longer be confirmed or used for a
+// report. It reports whether the preview was still held and unexpired; a
+// cancelled or unknown id behaves the same from then on.
+func (s *learningPreviewStore) cancel(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[id]
+	if !ok {
+		return false
+	}
+	delete(s.entries, id)
+	return entry.Expires.After(s.now())
 }
 
 type learningPreviewHit struct {
@@ -378,6 +425,125 @@ func learningSelectionDigest(rng TimeRange, items []learningPosition) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// learningPreviewContentDigest binds a previewId to the exact redacted
+// snippets shown to the user: target, selection digest and every snippet's
+// identity, flags and text. Recomputing it before generation catches a stored
+// entry that no longer matches what was confirmed.
+func learningPreviewContentDigest(target, selectionDigest string, snippets []learningPreviewSnippet) string {
+	type item struct {
+		ProjectID  string `json:"projectId"`
+		SessionKey string `json:"sessionKey"`
+		SnippetID  string `json:"snippetId"`
+		At         int64  `json:"at"`
+		Turn       int    `json:"turn"`
+		Role       string `json:"role"`
+		Text       string `json:"text"`
+		Redacted   bool   `json:"redacted"`
+		Truncated  bool   `json:"truncated"`
+	}
+	payload := struct {
+		Target          string `json:"target"`
+		SelectionDigest string `json:"selectionDigest"`
+		Snippets        []item `json:"snippets"`
+	}{Target: target, SelectionDigest: selectionDigest}
+	for _, s := range snippets {
+		payload.Snippets = append(payload.Snippets, item{
+			ProjectID: s.ProjectID, SessionKey: s.SessionKey, SnippetID: s.SnippetID,
+			At: s.At, Turn: s.Turn, Role: s.Role, Text: s.Text, Redacted: s.Redacted, Truncated: s.Truncated,
+		})
+	}
+	data, _ := json.Marshal(payload)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// verifyLearningPreviewForGeneration re-checks a stored preview right before a
+// report is generated: the previewId must still be held for the offline-mock
+// target and the same selection, its content digest must match the redacted
+// snippets that were shown, and every snippet must still read back from its
+// source to the same text. When a selection is supplied it must name exactly
+// the confirmed picks. A missing, cancelled or expired preview returns
+// ErrLearningPreviewInvalid; changed material returns ErrLearningSourceChanged
+// so the page has to preview and confirm again.
+func verifyLearningPreviewForGeneration(ctx context.Context, dir string, store *learningPreviewStore, id, target string, sel *learningSelection) (learningPreviewEntry, error) {
+	if store == nil || id == "" {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	entry, ok := store.get(id)
+	if !ok {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	if target == "" {
+		target = learningPreviewTarget
+	}
+	if entry.Target != learningPreviewTarget || target != entry.Target {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	if entry.Digest == "" || entry.ContentDigest == "" ||
+		learningPreviewContentDigest(entry.Target, entry.Digest, entry.Snippets) != entry.ContentDigest {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	if len(entry.Items) == 0 || len(entry.Snippets) != len(entry.Items) {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	stored := make([]learningPosition, 0, len(entry.Items))
+	for _, item := range entry.Items {
+		stored = append(stored, learningPosition{ProjectID: item.ProjectID, SessionKey: item.SessionKey, SnippetID: item.SnippetID})
+	}
+	if learningSelectionDigest(TimeRange{From: entry.From, To: entry.To}, stored) != entry.Digest {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	if sel != nil {
+		positions := make([]learningPosition, 0, len(entry.Snippets))
+		for _, s := range entry.Snippets {
+			positions = append(positions, learningPosition{
+				ProjectID: s.ProjectID, ProjectName: s.ProjectName, SessionKey: s.SessionKey,
+				SnippetID: s.SnippetID, At: s.At, Turn: s.Turn, Role: s.Role,
+			})
+		}
+		validated, err := validateLearningSelection(positions, *sel)
+		if err != nil {
+			return learningPreviewEntry{}, ErrLearningPreviewInvalid
+		}
+		if validated.Range.From != entry.From || validated.Range.To != entry.To ||
+			learningSelectionDigest(validated.Range, validated.Items) != entry.Digest {
+			return learningPreviewEntry{}, ErrLearningPreviewInvalid
+		}
+	}
+	if dir == "" {
+		return learningPreviewEntry{}, ErrLearningSourceChanged
+	}
+	hits, err := buildLearningPreviewHits(ctx, dir)
+	if err != nil {
+		return learningPreviewEntry{}, err
+	}
+	for _, s := range entry.Snippets {
+		hit, ok := hits[s.SnippetID]
+		if !ok || hit.Position.ProjectID != s.ProjectID || hit.Position.SessionKey != s.SessionKey {
+			return learningPreviewEntry{}, ErrLearningSourceChanged
+		}
+		raw, err := verifyLearningPreviewHit(hit)
+		if err != nil {
+			return learningPreviewEntry{}, err
+		}
+		text, redacted := redactLearningText(raw)
+		text, truncated := truncateLearningText(text, learningPreviewRunes)
+		if text != s.Text || redacted != s.Redacted || truncated != s.Truncated {
+			return learningPreviewEntry{}, ErrLearningSourceChanged
+		}
+	}
+	// The preview can be cancelled or expire while source files are being
+	// re-read. Check the current store entry against the clock and binding
+	// again before releasing it for generation.
+	current, ok := store.get(id)
+	if !ok || current.Target != entry.Target || current.From != entry.From || current.To != entry.To ||
+		current.Digest != entry.Digest || current.ContentDigest != entry.ContentDigest ||
+		learningPreviewContentDigest(current.Target, current.Digest, current.Snippets) != current.ContentDigest {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
+	return entry, nil
+}
+
 func buildLearningPreview(ctx context.Context, dir string, sel learningSelection) (learningPreviewResponse, error) {
 	hits, err := buildLearningPreviewHits(ctx, dir)
 	if err != nil {
@@ -446,10 +612,10 @@ func serveLearningPreview(w http.ResponseWriter, r *http.Request, sessions *sess
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, learningPreviewBody)
-	var sel learningSelection
+	var request learningPreviewRequest
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&sel); err != nil {
+	if err := decoder.Decode(&request); err != nil {
 		fail(http.StatusBadRequest, "", "invalid selection payload")
 		return
 	}
@@ -458,7 +624,12 @@ func serveLearningPreview(w http.ResponseWriter, r *http.Request, sessions *sess
 		fail(http.StatusBadRequest, "", "invalid selection payload")
 		return
 	}
-	preview, err := buildLearningPreview(r.Context(), sessions.dir, sel)
+	target, ok := request.resolvedTarget()
+	if !ok {
+		fail(http.StatusBadRequest, "target", "仅支持 offline-mock 目标。")
+		return
+	}
+	preview, err := buildLearningPreview(r.Context(), sessions.dir, request.selection())
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrLearningSourceChanged):
@@ -473,17 +644,44 @@ func serveLearningPreview(w http.ResponseWriter, r *http.Request, sessions *sess
 		}
 		return
 	}
-	id, ok := store.put(learningPreviewEntry{
-		From:     preview.From,
-		To:       preview.To,
-		Digest:   preview.SelectionDigest,
-		Sessions: preview.Sessions,
-		Snippets: preview.Snippets,
+	preview.Target = target
+	items := make([]learningSelectionItem, 0, len(preview.Snippets))
+	for _, snippet := range preview.Snippets {
+		items = append(items, learningSelectionItem{
+			ProjectID:  snippet.ProjectID,
+			SessionKey: snippet.SessionKey,
+			SnippetID:  snippet.SnippetID,
+		})
+	}
+	id, expires, ok := store.put(learningPreviewEntry{
+		From:          preview.From,
+		To:            preview.To,
+		Digest:        preview.SelectionDigest,
+		Target:        target,
+		ContentDigest: learningPreviewContentDigest(target, preview.SelectionDigest, preview.Snippets),
+		Items:         items,
+		Sessions:      preview.Sessions,
+		Snippets:      preview.Snippets,
 	})
 	if !ok {
 		fail(http.StatusServiceUnavailable, "", "preview unavailable")
 		return
 	}
 	preview.PreviewID = id
+	preview.ExpiresAt = expires.UnixMilli()
 	json.NewEncoder(w).Encode(preview)
+}
+
+// serveLearningPreviewCancel drops a previewId so a cancelled or superseded
+// preview can no longer be confirmed or generate a report. It is idempotent:
+// an unknown, expired or already cancelled id reports cancelled=false.
+func serveLearningPreviewCancel(w http.ResponseWriter, r *http.Request, store *learningPreviewStore) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	id := r.PathValue("id")
+	cancelled := false
+	if store != nil && id != "" {
+		cancelled = store.cancel(id)
+	}
+	json.NewEncoder(w).Encode(map[string]bool{"cancelled": cancelled})
 }

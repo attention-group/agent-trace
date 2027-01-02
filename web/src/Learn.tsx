@@ -19,7 +19,8 @@ import {
   toggleSession,
   toggleSnippet,
 } from "./learnSelection";
-import { parsePreviewPayload, type PreviewPayload } from "./learnPreview";
+import { parsePreviewPayload, previewMatchesRequest, type PreviewPayload } from "./learnPreview";
+import { credentialFromPreview, credentialState, PREVIEW_TARGET } from "./learnConsent";
 import {
   formatLocalDateTime,
   localDateString,
@@ -126,10 +127,15 @@ export function Learn() {
   const [preview, setPreview] = useState<PreviewPayload | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<{ kind: "stale" | "error"; message: string } | null>(null);
+  const [consent, setConsent] = useState<"pending" | "confirmed">("pending");
+  const [withdrawFailed, setWithdrawFailed] = useState<string[]>([]);
+  const [withdrawRetrying, setWithdrawRetrying] = useState(false);
   const requestSeq = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   const previewSeq = useRef(0);
   const previewInFlight = useRef<AbortController | null>(null);
+  const previewRef = useRef<PreviewPayload | null>(null);
+  const previewScope = useRef<{ selectionDigest: string; target: string } | null>(null);
   const result = useMemo(() => resolveRange(state.choice, now), [state.choice, now]);
   const zone = useMemo(() => timezoneLabel(now), [now]);
   const summary = useMemo(() => summarizeSelection(selected, items), [selected, items]);
@@ -140,13 +146,63 @@ export function Learn() {
   // A preview belongs to one exact selection: any change to the material or
   // picks withdraws it and stops a pending preview request. A cancelled or
   // superseded response must never repaint the panel.
+  function applyPreview(next: PreviewPayload | null) {
+    previewRef.current = next;
+    previewScope.current = next ? { selectionDigest: next.selectionDigest, target: PREVIEW_TARGET } : null;
+    setPreview(next);
+  }
+
+  // The previewId is dropped on the server too, so a cancelled or superseded
+  // credential cannot be confirmed later. It lives in memory only: nothing is
+  // written to browser storage and no report request is sent from here.
+  async function revokePreview(previewId: string): Promise<boolean> {
+    try {
+      const response = await fetch(`/api/learning/preview/${encodeURIComponent(previewId)}`, {
+        method: "DELETE",
+        cache: "no-store",
+        keepalive: true,
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // The panel closes immediately, but a failed withdrawal keeps the id so the
+  // user can retry: the old credential may still be accepted by the server.
+  function withdrawPreview(previewId: string) {
+    void revokePreview(previewId).then((ok) => {
+      setWithdrawFailed((list) =>
+        ok ? list.filter((id) => id !== previewId) : list.includes(previewId) ? list : [...list, previewId],
+      );
+    });
+  }
+
+  async function retryWithdraw() {
+    if (withdrawRetrying || withdrawFailed.length === 0) return;
+    const pending = [...withdrawFailed];
+    setWithdrawRetrying(true);
+    const results = await Promise.all(pending.map((id) => revokePreview(id)));
+    setWithdrawFailed((list) => {
+      const remaining = list.filter((id) => !pending.includes(id));
+      for (let i = 0; i < pending.length; i++) {
+        if (!results[i] && !remaining.includes(pending[i])) remaining.push(pending[i]);
+      }
+      return remaining;
+    });
+    setWithdrawRetrying(false);
+  }
+
   function resetPreview() {
     previewSeq.current += 1;
     previewInFlight.current?.abort();
     previewInFlight.current = null;
-    setPreview(null);
+    const current = previewRef.current;
+    if (current) withdrawPreview(current.previewId);
+    applyPreview(null);
     setPreviewLoading(false);
     setPreviewError(null);
+    setConsent("pending");
   }
 
   function resetSelection() {
@@ -339,19 +395,20 @@ export function Learn() {
       to: confirmed.range.to,
     });
     if (payload.items.length === 0) return;
-    previewInFlight.current?.abort();
+    // A new preview supersedes the previous credential: withdraw it first so
+    // an older previewId can never be confirmed afterwards.
+    resetPreview();
     const controller = new AbortController();
     previewInFlight.current = controller;
     const seq = ++previewSeq.current;
-    setPreview(null);
-    setPreviewError(null);
+    const request = { from: payload.from, to: payload.to, target: PREVIEW_TARGET, items: payload.items };
     setReady(null);
     setPreviewLoading(true);
     try {
       const response = await fetch("/api/learning/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, target: PREVIEW_TARGET }),
         signal: controller.signal,
         cache: "no-store",
       });
@@ -361,14 +418,19 @@ export function Learn() {
       } catch {
         body = null;
       }
-      if (seq !== previewSeq.current) return;
+      if (seq !== previewSeq.current) {
+        // A late success still created a server-side previewId: withdraw it.
+        const late = response.ok ? parsePreviewPayload(body) : null;
+        if (late) withdrawPreview(late.previewId);
+        return;
+      }
       if (response.status === 409) {
         // The sources moved on since the list was built: drop the stale picks
         // so the next attempt starts from a fresh selection.
         setSelected(emptySelection());
         setExpanded([]);
         setReady(null);
-        setPreview(null);
+        applyPreview(null);
         setPreviewLoading(false);
         setPreviewError({ kind: "stale", message: "来源已变化，请重新选择片段。" });
         return;
@@ -376,16 +438,56 @@ export function Learn() {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const parsed = parsePreviewPayload(body);
       if (!parsed) throw new Error("invalid preview payload");
-      setPreview(parsed);
+      if (!previewMatchesRequest(request, parsed)) {
+        withdrawPreview(parsed.previewId);
+        applyPreview(null);
+        setConsent("pending");
+        setPreviewLoading(false);
+        setPreviewError({ kind: "stale", message: "预览响应与当前选择不一致，请重新预览。" });
+        return;
+      }
+      applyPreview(parsed);
       setReady({ sessions: parsed.sessions.length, snippets: parsed.snippets.length });
       setPreviewLoading(false);
     } catch (error) {
       if (seq !== previewSeq.current) return;
       if (error instanceof DOMException && error.name === "AbortError") return;
-      setPreview(null);
+      applyPreview(null);
       setPreviewLoading(false);
       setPreviewError({ kind: "error", message: "无法生成预览，请稍后重试。" });
     }
+  }
+
+  // Confirming checks the credential against the selection, the offline-mock
+  // target and the clock before accepting it. An expired or foreign-target
+  // credential is withdrawn and the page asks for a fresh preview instead.
+  function confirmPreview() {
+    const current = previewRef.current;
+    const scope = previewScope.current;
+    if (!current || !scope) return;
+    const state = credentialState(credentialFromPreview(current), {
+      selectionDigest: scope.selectionDigest,
+      target: scope.target,
+      now: Date.now(),
+    });
+    if (state === "ok") {
+      setConsent("confirmed");
+      return;
+    }
+    resetPreview();
+    setPreviewError({
+      kind: "stale",
+      message: state === "expired" ? "预览已过期，请重新预览。" : "预览凭证已失效，请重新预览。",
+    });
+  }
+
+  // Removing one snippet narrows the selection: the shown credential is
+  // withdrawn and the panel closes so the next preview only carries the
+  // remaining picks.
+  function removePreviewSnippet(snippetId: string) {
+    resetPreview();
+    setSelected((current) => toggleSnippet(current, snippetId, false));
+    setReady(null);
   }
 
   return (
@@ -407,6 +509,20 @@ export function Learn() {
       </header>
       <div className="learn-content">
         <section className="learn-panel">
+          {withdrawFailed.length > 0 && (
+            <p role="alert" className="learn-preview-error learn-withdraw-error">
+              <XCircle size={15} />
+              预览已关闭，但旧凭证撤销失败，服务端仍可能接受它。
+              <button
+                type="button"
+                className="learn-withdraw-retry"
+                disabled={withdrawRetrying}
+                onClick={retryWithdraw}
+              >
+                {withdrawRetrying ? "正在重试撤销" : "重试撤销"}
+              </button>
+            </p>
+          )}
           <div className="between">
             <h2>学习范围</h2>
             <span className="learn-rule flex">
@@ -602,10 +718,29 @@ export function Learn() {
                             目标：离线模拟器（offline-mock） · 模型调用 {preview.modelCalls} 次
                           </p>
                         </div>
-                        <button type="button" className="learn-preview-cancel" onClick={cancelPreview}>
-                          取消预览
-                        </button>
+                        <div className="learn-preview-actions">
+                          <button type="button" className="learn-preview-repreview" onClick={proceed}>
+                            重新预览
+                          </button>
+                          <button
+                            type="button"
+                            className="primary learn-preview-confirm"
+                            disabled={consent === "confirmed"}
+                            onClick={confirmPreview}
+                          >
+                            {consent === "confirmed" ? "已确认" : "确认预览"}
+                          </button>
+                          <button type="button" className="learn-preview-cancel" onClick={cancelPreview}>
+                            取消预览
+                          </button>
+                        </div>
                       </div>
+                      {consent === "confirmed" && (
+                        <p role="status" className="learn-preview-confirmed">
+                          <CheckCircle2 size={15} />
+                          已确认预览：将按离线模拟器（offline-mock）处理这 {preview.snippets.length} 个片段。
+                        </p>
+                      )}
                       <p className="learn-hint">
                         所选时间：{formatLocalDateTime(preview.from)} → {formatLocalDateTime(preview.to)} ·{" "}
                         {preview.sessions.length} 个会话 · {preview.snippets.length} 个片段
@@ -617,14 +752,23 @@ export function Learn() {
                             className="learn-preview-snippet"
                             data-snippet-id={snippet.snippetId}
                           >
-                            <div className="learn-preview-meta">
-                              <span className="learn-preview-time">{formatLocalDateTime(snippet.at)}</span>
-                              <span>
-                                {snippet.projectName} · 第 {snippet.turn} 轮 ·{" "}
-                                {roleLabels[snippet.role] ?? snippet.role}
-                              </span>
-                              {snippet.redacted && <span className="learn-preview-badge">已脱敏</span>}
-                              {snippet.truncated && <span className="learn-preview-badge">已截断</span>}
+                            <div className="between learn-preview-snippet-head">
+                              <div className="learn-preview-meta">
+                                <span className="learn-preview-time">{formatLocalDateTime(snippet.at)}</span>
+                                <span>
+                                  {snippet.projectName} · 第 {snippet.turn} 轮 ·{" "}
+                                  {roleLabels[snippet.role] ?? snippet.role}
+                                </span>
+                                {snippet.redacted && <span className="learn-preview-badge">已脱敏</span>}
+                                {snippet.truncated && <span className="learn-preview-badge">已截断</span>}
+                              </div>
+                              <button
+                                type="button"
+                                className="learn-preview-remove"
+                                onClick={() => removePreviewSnippet(snippet.snippetId)}
+                              >
+                                移除片段
+                              </button>
                             </div>
                             <p className="learn-preview-text">{snippet.text}</p>
                           </li>

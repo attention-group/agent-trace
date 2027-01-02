@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,6 +25,7 @@ type previewTestResponse struct {
 	Sessions        []string                 `json:"sessions"`
 	Snippets        []learningPreviewSnippet `json:"snippets"`
 	ModelCalls      int                      `json:"modelCalls"`
+	ExpiresAt       int64                    `json:"expiresAt"`
 }
 
 func postPreview(t *testing.T, h http.Handler, addr string, body any) *httptest.ResponseRecorder {
@@ -76,7 +78,19 @@ func previewMux(reader *sessionReader) (*http.ServeMux, *learningPreviewStore) {
 	mux.HandleFunc("POST /api/learning/preview", func(w http.ResponseWriter, r *http.Request) {
 		serveLearningPreview(w, r, reader, previews)
 	})
+	mux.HandleFunc("DELETE /api/learning/preview/{id}", func(w http.ResponseWriter, r *http.Request) {
+		serveLearningPreviewCancel(w, r, previews)
+	})
 	return mux, previews
+}
+
+func deletePreview(t *testing.T, h http.Handler, addr, id string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodDelete, "http://"+addr+"/api/learning/preview/"+id, nil)
+	req.Host = addr
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
 }
 
 func previewWindow(t *testing.T, fromText, toText string) (int64, int64) {
@@ -267,7 +281,7 @@ func TestLearningPreviewStoreExpiresAndBounds(t *testing.T) {
 	now := time.Unix(1000, 0)
 	store := newLearningPreviewStore()
 	store.now = func() time.Time { return now }
-	first, ok := store.put(learningPreviewEntry{From: 1, To: 2, Digest: "d"})
+	first, _, ok := store.put(learningPreviewEntry{From: 1, To: 2, Digest: "d"})
 	if !ok {
 		t.Fatal("put failed")
 	}
@@ -280,7 +294,7 @@ func TestLearningPreviewStoreExpiresAndBounds(t *testing.T) {
 	}
 	var last string
 	for range learningPreviewMax + 5 {
-		id, ok := store.put(learningPreviewEntry{From: 1, To: 2, Digest: "d"})
+		id, _, ok := store.put(learningPreviewEntry{From: 1, To: 2, Digest: "d"})
 		if !ok {
 			t.Fatal("put failed")
 		}
@@ -491,4 +505,272 @@ func TestRedactLearningTextPatterns(t *testing.T) {
 	if !truncated || strings.ContainsRune(cut, '\uFFFD') || len([]rune(cut)) != learningPreviewRunes+1 {
 		t.Fatalf("truncated text has %d runes", len([]rune(cut)))
 	}
+}
+
+func TestLearningPreviewBindsTargetContentAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+		messageLine("2026-03-02T02:01:00Z", "assistant", "shop answer"),
+	)
+	addr := "127.0.0.1:19581"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T00:00:00Z", "2026-03-03T00:00:00Z")
+	sel := previewSelection(t, h, addr, from, to)
+	mux, previews := previewMux(reader)
+	w := postPreview(t, mux, addr, sel)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var got previewTestResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != "offline-mock" || got.ExpiresAt <= 0 || len(got.Snippets) != 2 {
+		t.Fatalf("unexpected preview: %+v", got)
+	}
+	previews.mu.Lock()
+	entry, ok := previews.entries[got.PreviewID]
+	previews.mu.Unlock()
+	if !ok {
+		t.Fatal("preview entry missing")
+	}
+	if entry.Target != "offline-mock" || entry.ContentDigest == "" || entry.Digest != got.SelectionDigest {
+		t.Fatalf("entry not bound to target and digests: %+v", entry)
+	}
+	if len(entry.Items) != 2 || len(entry.Snippets) != 2 || entry.Items[0].SnippetID != got.Snippets[0].SnippetID {
+		t.Fatalf("entry not bound to the picked items: %+v", entry)
+	}
+	if entry.Expires.UnixMilli() != got.ExpiresAt {
+		t.Fatalf("expiresAt %d does not match stored expiry %d", got.ExpiresAt, entry.Expires.UnixMilli())
+	}
+	if entry.ContentDigest == learningPreviewContentDigest("other-target", entry.Digest, entry.Snippets) {
+		t.Fatal("content digest must include the target")
+	}
+	// An unsupported target is rejected before anything is stored.
+	bad := map[string]any{"from": sel.From, "to": sel.To, "items": sel.Items, "target": "cloud-model"}
+	w = postPreview(t, mux, addr, bad)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"target"`) {
+		t.Fatalf("unsupported target status = %d, body = %s", w.Code, w.Body.String())
+	}
+	previews.mu.Lock()
+	stored := len(previews.entries)
+	previews.mu.Unlock()
+	if stored != 1 {
+		t.Fatalf("stored previews = %d, want 1", stored)
+	}
+	explicit := map[string]any{"from": sel.From, "to": sel.To, "items": sel.Items, "target": "offline-mock"}
+	if w := postPreview(t, mux, addr, explicit); w.Code != http.StatusOK {
+		t.Fatalf("explicit offline-mock status = %d, body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLearningPreviewCancelInvalidatesCredential(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+	)
+	addr := "127.0.0.1:19582"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T00:00:00Z", "2026-03-03T00:00:00Z")
+	sel := previewSelection(t, h, addr, from, to)
+	mux, previews := previewMux(reader)
+	w := postPreview(t, mux, addr, sel)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var got previewTestResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	del := deletePreview(t, mux, addr, got.PreviewID)
+	if del.Code != http.StatusOK || del.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(del.Body.String(), `"cancelled":true`) {
+		t.Fatalf("cancel status = %d, body = %s", del.Code, del.Body.String())
+	}
+	if _, ok := previews.get(got.PreviewID); ok {
+		t.Fatal("cancelled preview should be gone")
+	}
+	if again := deletePreview(t, mux, addr, got.PreviewID); !strings.Contains(again.Body.String(), `"cancelled":false`) {
+		t.Fatalf("second cancel body = %s", again.Body.String())
+	}
+	if unknown := deletePreview(t, mux, addr, "missing-id"); unknown.Code != http.StatusOK ||
+		!strings.Contains(unknown.Body.String(), `"cancelled":false`) {
+		t.Fatalf("unknown cancel status = %d, body = %s", unknown.Code, unknown.Body.String())
+	}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &sel); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("cancelled preview verify err = %v", err)
+	}
+	now := time.Unix(5000, 0)
+	store := newLearningPreviewStore()
+	store.now = func() time.Time { return now }
+	expiring, _, ok := store.put(learningPreviewEntry{From: 1, To: 2, Digest: "d", Target: "offline-mock"})
+	if !ok {
+		t.Fatal("put failed")
+	}
+	now = now.Add(learningPreviewTTL + time.Second)
+	if store.cancel(expiring) {
+		t.Fatal("cancelling an expired preview should report false")
+	}
+}
+
+func TestLearningPreviewVerifyForGenerationRechecksBinding(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shop.jsonl")
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+		messageLine("2026-03-02T02:01:00Z", "assistant", "shop answer"),
+	)
+	addr := "127.0.0.1:19583"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T00:00:00Z", "2026-03-03T00:00:00Z")
+	sel := previewSelection(t, h, addr, from, to)
+	mux, previews := previewMux(reader)
+	w := postPreview(t, mux, addr, sel)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var got previewTestResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &sel)
+	if err != nil || len(entry.Snippets) != 2 || entry.Target != "offline-mock" {
+		t.Fatalf("verify ok case = %+v, %v", entry, err)
+	}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", nil); err != nil {
+		t.Fatalf("verify without selection = %v", err)
+	}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "cloud-model", &sel); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("other target err = %v", err)
+	}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, "missing-id", "", &sel); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("missing preview err = %v", err)
+	}
+	otherWindow := learningSelection{From: sel.From + 1, To: sel.To, Items: sel.Items}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &otherWindow); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("other window err = %v", err)
+	}
+	otherPicks := learningSelection{From: sel.From, To: sel.To, Items: sel.Items[:1]}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &otherPicks); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("other picks err = %v", err)
+	}
+	// A stored entry whose text no longer matches its content digest fails.
+	previews.mu.Lock()
+	tampered := previews.entries[got.PreviewID]
+	tampered.Snippets[0].Text = "tampered text"
+	previews.entries[got.PreviewID] = tampered
+	previews.mu.Unlock()
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &sel); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("tampered content err = %v", err)
+	}
+	previews.mu.Lock()
+	restored := previews.entries[got.PreviewID]
+	restored.Snippets[0].Text = got.Snippets[0].Text
+	previews.entries[got.PreviewID] = restored
+	previews.mu.Unlock()
+	// Expiry is checked at generation time as well.
+	base := time.Now()
+	previews.now = func() time.Time { return base.Add(learningPreviewTTL + time.Second) }
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, got.PreviewID, "", &sel); !errors.Is(err, ErrLearningPreviewInvalid) {
+		t.Fatalf("expired preview err = %v", err)
+	}
+	previews.now = time.Now
+	// Changed source material must be confirmed again, not generated from.
+	w = postPreview(t, mux, addr, sel)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fresh preview status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var fresh previewTestResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := bytes.Replace(raw, []byte("shop answer"), []byte("shop answer v2"), 1)
+	if err := os.WriteFile(path, rewritten, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyLearningPreviewForGeneration(context.Background(), dir, previews, fresh.PreviewID, "", &sel); !errors.Is(err, ErrLearningSourceChanged) {
+		t.Fatalf("changed source err = %v", err)
+	}
+}
+
+type onceContext struct {
+	context.Context
+	once sync.Once
+	hook func()
+}
+
+func (c *onceContext) Err() error {
+	c.once.Do(c.hook)
+	return c.Context.Err()
+}
+
+func TestLearningPreviewVerifyRechecksCancelAndExpiryDuringReadback(t *testing.T) {
+	dir := t.TempDir()
+	writeRolloutFile(t, dir, "shop.jsonl",
+		`{"timestamp":"2026-03-02T01:00:00Z","type":"session_meta","payload":{"id":"shop-session","cwd":"/sample/shop"}}`,
+		`{"timestamp":"2026-03-02T02:00:00Z","type":"turn_context","payload":{"turn_id":"shop-t1"}}`,
+		messageLine("2026-03-02T02:00:00Z", "user", "shop question"),
+		messageLine("2026-03-02T02:05:00Z", "assistant", "shop answer"),
+	)
+	addr := "127.0.0.1:19584"
+	reader := &sessionReader{dir: dir}
+	h := handler(addr, nil, reader)
+	from, to := previewWindow(t, "2026-03-02T00:00:00Z", "2026-03-03T00:00:00Z")
+	sel := previewSelection(t, h, addr, from, to)
+	mux, previews := previewMux(reader)
+	create := func() previewTestResponse {
+		t.Helper()
+		w := postPreview(t, mux, addr, sel)
+		if w.Code != http.StatusOK {
+			t.Fatalf("preview status = %d, body = %s", w.Code, w.Body.String())
+		}
+		var got previewTestResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.PreviewID == "" || len(got.Snippets) != 2 {
+			t.Fatalf("unexpected preview response: %+v", got)
+		}
+		return got
+	}
+	t.Run("cancelled during readback", func(t *testing.T) {
+		got := create()
+		ctx := &onceContext{Context: context.Background(), hook: func() { previews.cancel(got.PreviewID) }}
+		entry, err := verifyLearningPreviewForGeneration(ctx, dir, previews, got.PreviewID, "", &sel)
+		if !errors.Is(err, ErrLearningPreviewInvalid) || entry.Target != "" || len(entry.Snippets) != 0 || len(entry.Items) != 0 {
+			t.Fatalf("verify after cancel during readback = %+v, %v", entry, err)
+		}
+		if _, ok := previews.get(got.PreviewID); ok {
+			t.Fatal("preview should stay cancelled")
+		}
+	})
+	t.Run("expired during readback", func(t *testing.T) {
+		base := time.Now()
+		now := base
+		previews.now = func() time.Time { return now }
+		defer func() { previews.now = time.Now }()
+		got := create()
+		ctx := &onceContext{Context: context.Background(), hook: func() { now = base.Add(learningPreviewTTL + time.Second) }}
+		entry, err := verifyLearningPreviewForGeneration(ctx, dir, previews, got.PreviewID, "", &sel)
+		if !errors.Is(err, ErrLearningPreviewInvalid) || entry.Target != "" || len(entry.Snippets) != 0 || len(entry.Items) != 0 {
+			t.Fatalf("verify after expiry during readback = %+v, %v", entry, err)
+		}
+		if _, ok := previews.get(got.PreviewID); ok {
+			t.Fatal("expired preview should be dropped")
+		}
+	})
 }

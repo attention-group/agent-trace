@@ -270,7 +270,15 @@
   color: #2f5f86;
 }
 
-.learn-preview-cancel {
+.learn-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.learn-preview-cancel,
+.learn-preview-repreview,
+.learn-preview-remove {
   height: 28px;
   padding: 0 12px;
   border-radius: 7px;
@@ -279,6 +287,42 @@
   color: #2c4a63;
   font-size: 12px;
   width: auto;
+}
+
+.learn-preview-confirm {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  width: auto;
+}
+
+.learn-preview-confirm:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.learn-preview-remove {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.learn-preview-snippet-head {
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.learn-preview-confirmed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #e8f3ec;
+  color: #216a4a;
+  font-size: 12px;
 }
 
 .learn-preview-list {
@@ -598,4 +642,22 @@
   .learn-snippet-list {
     padding-left: 24px;
   }
+}
+
+.learn-withdraw-error {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.learn-withdraw-error button {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid #e0a37a;
+  border-radius: 8px;
+  background: white;
+  color: #984420;
+  font-size: 12px;
+  width: auto;
 }
