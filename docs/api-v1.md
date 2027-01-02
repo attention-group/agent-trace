@@ -96,9 +96,9 @@ v1 索引在事务中升级到 v2。首次遇到缺少摘要的旧游标时重�
 
 ## 后续索引模式约定
 
-以下接口尚未启用。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
+实时推送已在 D09 启用，告警、报告与对比接口留待后续开发。时间采用 Unix 毫秒，范围为左闭右开。缺失量为 null，实测零保留 0。
 
-- 后续 `alert` 通知沿用 SSE 序号和按键回查机制。大输出告警要求已记录输出严格大于 102400 字节。
+- `GET /api/events` 用 SSE id 传递已提交的递增序号。call、alert 和 reset 通知不带正文，按键回查详情。大输出告警要求已记录输出严格大于 102400 字节。
 - `POST /api/learning/preview` 已按 D08 接入，见下文「D08 学习预览」。`POST /api/learning/reports` 绑定确认过的预览和 offline-mock，结果由 `GET /api/learning/reports/{id}` 获取。
 - `POST /api/comparisons` 接收 projectId、tool、before 和 after，按调用开始时间分组。失败率分母仅含成功和失败，分母为零时返回 null，同时展示有效分母、排除数及覆盖率。
 

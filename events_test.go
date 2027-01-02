@@ -46,7 +46,7 @@ func TestEventsReplayAndFollow(t *testing.T) {
 	for i := 1; i <= 9; i++ {
 		appendCall(i)
 	}
-	const addr = "127.0.0.1:19529"
+	const addr = "127.0.0.1:19541"
 	h := handler(addr, nil, s)
 	request := func(cursor string) *httptest.ResponseRecorder {
 		t.Helper()
