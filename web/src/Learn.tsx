@@ -19,7 +19,7 @@ import {
   toggleSession,
   toggleSnippet,
 } from "./learnSelection";
-import { parsePreviewPayload, type PreviewPayload } from "./learnPreview";
+import { parsePreviewPayload, previewMatchesRequest, type PreviewPayload } from "./learnPreview";
 import { credentialFromPreview, credentialState, PREVIEW_TARGET } from "./learnConsent";
 import {
   formatLocalDateTime,
@@ -128,6 +128,8 @@ export function Learn() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<{ kind: "stale" | "error"; message: string } | null>(null);
   const [consent, setConsent] = useState<"pending" | "confirmed">("pending");
+  const [withdrawFailed, setWithdrawFailed] = useState<string[]>([]);
+  const [withdrawRetrying, setWithdrawRetrying] = useState(false);
   const requestSeq = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   const previewSeq = useRef(0);
@@ -153,12 +155,42 @@ export function Learn() {
   // The previewId is dropped on the server too, so a cancelled or superseded
   // credential cannot be confirmed later. It lives in memory only: nothing is
   // written to browser storage and no report request is sent from here.
+  async function revokePreview(previewId: string): Promise<boolean> {
+    try {
+      const response = await fetch(`/api/learning/preview/${encodeURIComponent(previewId)}`, {
+        method: "DELETE",
+        cache: "no-store",
+        keepalive: true,
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // The panel closes immediately, but a failed withdrawal keeps the id so the
+  // user can retry: the old credential may still be accepted by the server.
   function withdrawPreview(previewId: string) {
-    void fetch(`/api/learning/preview/${encodeURIComponent(previewId)}`, {
-      method: "DELETE",
-      cache: "no-store",
-      keepalive: true,
-    }).catch(() => {});
+    void revokePreview(previewId).then((ok) => {
+      setWithdrawFailed((list) =>
+        ok ? list.filter((id) => id !== previewId) : list.includes(previewId) ? list : [...list, previewId],
+      );
+    });
+  }
+
+  async function retryWithdraw() {
+    if (withdrawRetrying || withdrawFailed.length === 0) return;
+    const pending = [...withdrawFailed];
+    setWithdrawRetrying(true);
+    const results = await Promise.all(pending.map((id) => revokePreview(id)));
+    setWithdrawFailed((list) => {
+      const remaining = list.filter((id) => !pending.includes(id));
+      for (let i = 0; i < pending.length; i++) {
+        if (!results[i] && !remaining.includes(pending[i])) remaining.push(pending[i]);
+      }
+      return remaining;
+    });
+    setWithdrawRetrying(false);
   }
 
   function resetPreview() {
@@ -369,6 +401,7 @@ export function Learn() {
     const controller = new AbortController();
     previewInFlight.current = controller;
     const seq = ++previewSeq.current;
+    const request = { from: payload.from, to: payload.to, target: PREVIEW_TARGET, items: payload.items };
     setReady(null);
     setPreviewLoading(true);
     try {
@@ -385,7 +418,12 @@ export function Learn() {
       } catch {
         body = null;
       }
-      if (seq !== previewSeq.current) return;
+      if (seq !== previewSeq.current) {
+        // A late success still created a server-side previewId: withdraw it.
+        const late = response.ok ? parsePreviewPayload(body) : null;
+        if (late) withdrawPreview(late.previewId);
+        return;
+      }
       if (response.status === 409) {
         // The sources moved on since the list was built: drop the stale picks
         // so the next attempt starts from a fresh selection.
@@ -400,6 +438,14 @@ export function Learn() {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const parsed = parsePreviewPayload(body);
       if (!parsed) throw new Error("invalid preview payload");
+      if (!previewMatchesRequest(request, parsed)) {
+        withdrawPreview(parsed.previewId);
+        applyPreview(null);
+        setConsent("pending");
+        setPreviewLoading(false);
+        setPreviewError({ kind: "stale", message: "预览响应与当前选择不一致，请重新预览。" });
+        return;
+      }
       applyPreview(parsed);
       setReady({ sessions: parsed.sessions.length, snippets: parsed.snippets.length });
       setPreviewLoading(false);
@@ -463,6 +509,20 @@ export function Learn() {
       </header>
       <div className="learn-content">
         <section className="learn-panel">
+          {withdrawFailed.length > 0 && (
+            <p role="alert" className="learn-preview-error learn-withdraw-error">
+              <XCircle size={15} />
+              预览已关闭，但旧凭证撤销失败，服务端仍可能接受它。
+              <button
+                type="button"
+                className="learn-withdraw-retry"
+                disabled={withdrawRetrying}
+                onClick={retryWithdraw}
+              >
+                {withdrawRetrying ? "正在重试撤销" : "重试撤销"}
+              </button>
+            </p>
+          )}
           <div className="between">
             <h2>学习范围</h2>
             <span className="learn-rule flex">

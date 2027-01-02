@@ -60,3 +60,34 @@ export function parsePreviewPayload(value: unknown): PreviewPayload | null {
   }
   return { previewId, from, to, target, selectionDigest, sessions, snippets, modelCalls, expiresAt };
 }
+
+export type PreviewRequest = {
+  from: number;
+  to: number;
+  target: string;
+  items: { projectId: string; sessionKey: string; snippetId: string }[];
+};
+
+/**
+ * Confirms a preview response belongs to the request the page just sent: the
+ * target, window and the exact set of snippet identities must match. The
+ * response's own selectionDigest cannot be its only check, otherwise a stale
+ * or replayed response could confirm itself.
+ */
+export function previewMatchesRequest(request: PreviewRequest, preview: PreviewPayload): boolean {
+  if (preview.target !== request.target) return false;
+  if (preview.from !== request.from || preview.to !== request.to) return false;
+  if (preview.snippets.length !== request.items.length) return false;
+  const want = new Set(request.items.map((item) => `${item.projectId}\n${item.sessionKey}\n${item.snippetId}`));
+  if (want.size !== request.items.length) return false;
+  const seen = new Set<string>();
+  const sessions = new Set<string>();
+  for (const snippet of preview.snippets) {
+    const key = `${snippet.projectId}\n${snippet.sessionKey}\n${snippet.snippetId}`;
+    if (!want.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    sessions.add(snippet.sessionKey);
+  }
+  if (preview.sessions.length !== sessions.size) return false;
+  return preview.sessions.every((key) => sessions.has(key));
+}

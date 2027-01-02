@@ -25,7 +25,7 @@ import {
   toggleSession,
   toggleSnippet,
 } from "./src/learnSelection.ts";
-import { parsePreviewPayload } from "./src/learnPreview.ts";
+import { parsePreviewPayload, previewMatchesRequest } from "./src/learnPreview.ts";
 import { credentialFromPreview, credentialState, PREVIEW_TARGET } from "./src/learnConsent.ts";
 
 const HOUR = 3_600_000;
@@ -1130,6 +1130,39 @@ test("learn page: preview redacts picked snippets, can be cancelled and asks to 
   assert.deepEqual(errors, []);
 });
 
+test("preview response must match the requested target, window and snippet identities", () => {
+  const request = {
+    from: 10,
+    to: 20,
+    target: "offline-mock",
+    items: [
+      { projectId: "p1", sessionKey: "s1", snippetId: "id-1" },
+      { projectId: "p1", sessionKey: "s1", snippetId: "id-2" },
+    ],
+  };
+  const snippet = (snippetId, extra = {}) => ({
+    projectId: "p1", projectName: "shop", sessionKey: "s1", snippetId,
+    at: 15, turn: 1, role: "user", text: "visible", redacted: false, truncated: false, ...extra,
+  });
+  const base = {
+    previewId: "preview-1", from: 10, to: 20, target: "offline-mock", selectionDigest: "d1",
+    sessions: ["s1"], snippets: [snippet("id-1"), snippet("id-2")], modelCalls: 0, expiresAt: 5000,
+  };
+  assert.equal(previewMatchesRequest(request, base), true);
+  // Same snippet count but one identity swapped out cannot pass.
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [snippet("id-1"), snippet("id-3")] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [snippet("id-1"), snippet("id-2", { projectId: "p2" })] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [snippet("id-1"), snippet("id-2", { sessionKey: "s2" })] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [base.snippets[0]] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [...base.snippets, snippet("id-3")] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, snippets: [snippet("id-1"), snippet("id-1")] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, from: 11 }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, to: 21 }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, target: "cloud-model" }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, sessions: ["s1", "s2"] }), false);
+  assert.equal(previewMatchesRequest(request, { ...base, sessions: ["s2"] }), false);
+});
+
 test("consent helpers reject expired, foreign-target and mismatched credentials", () => {
   const payload = {
     previewId: "p1",
@@ -1258,5 +1291,145 @@ test("learn page: preview can be confirmed, narrowed by removing a snippet and p
   for (let n = 0; n < 40 && cancelRequests.length < 3; n++) await delay(50);
   assert.equal(cancelRequests.length, 3);
   assert.deepEqual(await p.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: failed preview withdrawal stays retryable and keeps the old id unusable", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "shop question one", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "shop answer one", turn: 1 },
+    ]),
+  };
+  const { p, errors, cancelRequests } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+    "19538",
+  );
+  const reportRequests = [];
+  p.on("request", (r) => {
+    if (r.url().includes("/api/learning/reports")) reportRequests.push(r.url());
+  });
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).locator(".learn-session-check").check();
+  await p.locator(".learn-continue").click();
+  await p.locator(".learn-preview").waitFor();
+  await p.locator(".learn-preview-confirm").click();
+  await p.locator(".learn-preview-confirmed").waitFor();
+
+  const withdrawPattern = /\/api\/learning\/preview\/[0-9a-f]{32}$/;
+  let failedWithdrawals = 0;
+  await p.route(withdrawPattern, (route) => {
+    if (route.request().method() !== "DELETE" || failedWithdrawals > 0) return route.fallback();
+    failedWithdrawals += 1;
+    return route.fulfill({ status: 503, contentType: "application/json", body: '{"cancelled":false}' });
+  });
+
+  await p.locator(".learn-preview-cancel").click();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(await p.locator(".learn-preview-confirmed").count(), 0);
+  assert.ok(!(await p.locator("body").innerText()).includes("shop answer one"));
+  const alert = p.locator(".learn-withdraw-error");
+  await alert.waitFor();
+  assert.match(await alert.innerText(), /撤销失败/);
+  for (let n = 0; n < 40 && cancelRequests.length < 1; n++) await delay(50);
+  assert.equal(cancelRequests.length, 1);
+  const previewId = cancelRequests[0].url().match(/\/api\/learning\/preview\/([0-9a-f]{32})$/)?.[1];
+  assert.ok(previewId);
+  assert.equal(failedWithdrawals, 1);
+  await p.unroute(withdrawPattern);
+
+  const retryResponse = p.waitForResponse(
+    (r) => r.url().endsWith(`/api/learning/preview/${previewId}`) && r.request().method() === "DELETE",
+  );
+  await p.getByRole("button", { name: "重试撤销" }).click();
+  const retried = await retryResponse;
+  assert.equal(retried.status(), 200);
+  await p.locator(".learn-withdraw-error").waitFor({ state: "detached" });
+
+  const again = await fetch(`http://127.0.0.1:19538/api/learning/preview/${previewId}`, { method: "DELETE" }).then((r) => r.json());
+  assert.equal(again.cancelled, false);
+  assert.deepEqual(await p.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+  assert.deepEqual(reportRequests, []);
+  assert.deepEqual(errors, []);
+});
+
+test("learn page: replayed preview response with an excluded snippet is rejected", { timeout: 45000 }, async (t) => {
+  const files = {
+    "shop.jsonl": rolloutLines("shop-session", "/synthetic/shop", [
+      { at: "2026-03-02T02:00:00Z", role: "user", text: "shop question one", turn: 1 },
+      { at: "2026-03-02T02:05:00Z", role: "assistant", text: "shop answer one", turn: 1 },
+    ]),
+    "blog.jsonl": rolloutLines("blog-session", "/synthetic/blog", [
+      { at: "2026-03-02T03:00:00Z", role: "assistant", text: "EXCLUDED_3", turn: 1 },
+    ]),
+  };
+  const { p, errors } = await openLearnWithFiles(
+    t,
+    new Date("2026-03-02T12:00:00Z"),
+    "Asia/Shanghai",
+    files,
+    "19539",
+  );
+  const reportRequests = [];
+  p.on("request", (r) => {
+    if (r.url().includes("/api/learning/reports")) reportRequests.push(r.url());
+  });
+  await p.getByRole("button", { name: "自定义" }).click();
+  await p.getByLabel("开始日期").fill("2026-03-02");
+  await p.getByLabel("结束日期").fill("2026-03-02");
+  await p.getByRole("button", { name: "查询学习候选" }).click();
+  await p.locator(".learn-candidate").first().waitFor();
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).locator(".learn-session-check").check();
+  await p.locator(".learn-candidate").filter({ hasText: "blog" }).locator(".learn-session-check").check();
+  const oldPreview = p.waitForResponse(
+    (r) => r.url().endsWith("/api/learning/preview") && r.request().method() === "POST",
+  );
+  await p.locator(".learn-continue").click();
+  const oldBody = await (await oldPreview).text();
+  assert.ok(oldBody.includes("EXCLUDED_3"));
+  await p.locator(".learn-preview").waitFor();
+  assert.ok((await p.locator(".learn-preview").innerText()).includes("EXCLUDED_3"));
+
+  await p.locator(".learn-preview-cancel").click();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  await p.locator(".learn-clear").click();
+  await p.locator(".learn-candidate").filter({ hasText: "shop" }).locator(".learn-session-check").check();
+  assert.match(await p.locator(".learn-selection-summary").innerText(), /已选 1 个会话 · 2 个片段/);
+
+  let replayOld = true;
+  await p.route(/\/api\/learning\/preview$/, async (route) => {
+    if (route.request().method() === "POST" && replayOld) {
+      replayOld = false;
+      return route.fulfill({ status: 200, contentType: "application/json", body: oldBody });
+    }
+    return route.continue();
+  });
+  await p.locator(".learn-continue").click();
+  const mismatch = p.locator(".learn-preview-error").filter({ hasText: "预览响应与当前选择不一致" });
+  await mismatch.waitFor();
+  assert.equal(await p.locator(".learn-preview").count(), 0);
+  assert.equal(await p.locator(".learn-preview-confirm").count(), 0);
+  assert.equal(await p.locator(".learn-preview-confirmed").count(), 0);
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 0);
+  assert.ok(!(await p.locator("body").innerText()).includes("EXCLUDED_3"));
+  assert.equal(replayOld, false);
+
+  // A normal request for the remaining S1 selection still works afterwards.
+  await p.locator(".learn-continue").click();
+  await p.locator(".learn-preview").waitFor();
+  assert.equal(await p.locator(".learn-preview-snippet").count(), 2);
+  const previewText = await p.locator(".learn-preview").innerText();
+  assert.ok(previewText.includes("shop question one") && previewText.includes("shop answer one"));
+  assert.ok(!previewText.includes("EXCLUDED_3"));
+  await p.locator(".learn-preview-confirm").click();
+  await p.locator(".learn-preview-confirmed").waitFor();
+  assert.deepEqual(reportRequests, []);
   assert.deepEqual(errors, []);
 });

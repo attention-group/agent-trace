@@ -643,3 +643,21 @@
     padding-left: 24px;
   }
 }
+
+.learn-withdraw-error {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.learn-withdraw-error button {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid #e0a37a;
+  border-radius: 8px;
+  background: white;
+  color: #984420;
+  font-size: 12px;
+  width: auto;
+}

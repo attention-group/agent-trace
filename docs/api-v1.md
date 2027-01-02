@@ -173,14 +173,14 @@ node --test web/learn.test.mjs
 
 `DELETE /api/learning/preview/{id}` 取消一个预览凭证：响应禁止缓存，返回 `{"cancelled": true}`（仍有效并被移除）或 `{"cancelled": false}`（未知、已过期或已取消），重复取消结果一致。取消后的 `previewId` 不再能通过生成前复核。
 
-生成前复核函数 `verifyLearningPreviewForGeneration` 供后续生成接口调用：按 `previewId` 取回未过期条目，核对目标为 `offline-mock`、内容摘要与内存片段一致、选区摘要与 `items` 一致；传入选区时还要求窗口与选中片段和确认时完全相同。随后重新列出会话目录并逐片段核对文件身份、行摘要与片段 ID，再重新脱敏与截断，结果必须与内存中展示的片段文本和标记一致。凭证缺失、被取消、过期、目标或选区不符返回 `ErrLearningPreviewInvalid`；来源材料改变返回 `ErrLearningSourceChanged`，必须重新预览并确认。
+生成前复核函数 `verifyLearningPreviewForGeneration` 供后续生成接口调用：按 `previewId` 取回未过期条目，核对目标为 `offline-mock`、内容摘要与内存片段一致、选区摘要与 `items` 一致；传入选区时还要求窗口与选中片段和确认时完全相同。随后重新列出会话目录并逐片段核对文件身份、行摘要与片段 ID，再重新脱敏与截断，结果必须与内存中展示的片段文本和标记一致；文件回读结束后再次按当前时钟与绑定复核该 `previewId`，回读期间被取消或到期的凭证同样失效。凭证缺失、被取消、过期、目标或选区不符返回 `ErrLearningPreviewInvalid`；来源材料改变返回 `ErrLearningSourceChanged`，必须重新预览并确认。
 
 页面行为：
 
 - 预览面板提供「重新预览」「确认预览」「取消预览」以及每个片段的「移除片段」。「确认预览」前按当前目标、选区摘要与本地时钟核对凭证，过期或目标不符时关闭面板并提示「预览已过期，请重新预览。」；确认成功后显示已确认提示并禁用确认按钮。
 - 「移除片段」把该片段移出选区并撤回当前凭证；「重新预览」先撤回旧凭证再按当前选区请求新预览；「取消预览」关闭面板并保留勾选。
-- 撤回凭证时向 `DELETE /api/learning/preview/{id}` 发送一次请求；凭证只保存在页面内存，不写入 `localStorage` 或 `sessionStorage`，确认与取消都不会请求 `POST /api/learning/reports`。
-- 任何选区、范围、项目变化或迟到响应都被序号与取消信号丢弃，旧凭证不会重新显示或带入下一次预览。
+- 撤回凭证时向 `DELETE /api/learning/preview/{id}` 发送请求；面板与确认态立即清除，撤销请求非 2xx 或网络失败时保留待撤销 id 并显示失败提示与「重试撤销」，重试成功后再次撤销同一 id 返回 `cancelled: false`。凭证只保存在页面内存，不写入 `localStorage` 或 `sessionStorage`，确认与取消都不会请求 `POST /api/learning/reports`。
+- 收到预览响应后先独立核对目标、窗口、`sessions` 与片段标识集合是否与本次请求一致，不一致时不展示、不进入确认，撤回响应中的 `previewId` 并提示重新预览。任何选区、范围、项目变化或迟到响应都被序号与取消信号丢弃；迟到成功响应若能解析出 `previewId`，同样立即撤回。
 
 冒烟（合成数据，隔离 `HOME`、`CODEX_HOME`）：
 

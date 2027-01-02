@@ -532,6 +532,15 @@ func verifyLearningPreviewForGeneration(ctx context.Context, dir string, store *
 			return learningPreviewEntry{}, ErrLearningSourceChanged
 		}
 	}
+	// The preview can be cancelled or expire while source files are being
+	// re-read. Check the current store entry against the clock and binding
+	// again before releasing it for generation.
+	current, ok := store.get(id)
+	if !ok || current.Target != entry.Target || current.From != entry.From || current.To != entry.To ||
+		current.Digest != entry.Digest || current.ContentDigest != entry.ContentDigest ||
+		learningPreviewContentDigest(current.Target, current.Digest, current.Snippets) != current.ContentDigest {
+		return learningPreviewEntry{}, ErrLearningPreviewInvalid
+	}
 	return entry, nil
 }
 
